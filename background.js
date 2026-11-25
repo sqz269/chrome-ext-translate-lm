@@ -265,7 +265,8 @@ const TRANSLATE_MODEL = {
   vertexhybrid: 'gemini-3.8-flash-low',
   vertexargonflash: 'gemini-3.6-flash-minimal',
   vertexcarbonflash: 'gemini-3.6-flash-minimal',
-  vertexcarbonhydrogen: 'gemini-4-hydrogen-low'
+  vertexcarbonhydrogen: 'gemini-4-hydrogen-low',
+  vertexneonflash: 'gemini-3.6-flash-minimal'
 };
 
 function usesImageVerification(cfg) {
@@ -306,7 +307,7 @@ async function callLM(messages, opts = {}) {
   }
   if (cfg.model) body.model = cfg.model;
   if (TRANSLATE_MODEL[cfg.provider] && opts.kind !== 'detect') body.model = TRANSLATE_MODEL[cfg.provider];
-  if (cfg.provider?.startsWith('vertex')) body.max_tokens = opts.kind === 'text' ? 2048 : 4096;
+  if (cfg.provider?.startsWith('vertex')) body.max_tokens = opts.kind === 'text' ? 2048 : 8192;
   if (opts.responseFormat) body.response_format = opts.responseFormat;
 
   const t0 = performance.now();

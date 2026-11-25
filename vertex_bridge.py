@@ -23,6 +23,7 @@ MODELS = {
     'gemini-4-argon-low': ('gemini-4-argon', 'LOW'),  # Argon has no MINIMAL level.
     'gemini-4-carbon-low': ('gemini-4-carbon', 'LOW'),  # Carbon has no MINIMAL level either.
     'gemini-4-hydrogen-low': ('gemini-4-hydrogen', 'LOW'),  # Nor does Hydrogen.
+    'gemini-4-neon-low': ('gemini-4-neon', 'LOW'),  # Nor does Neon.
 }
 MAX_BODY = 20 * 1024 * 1024
 
@@ -110,7 +111,7 @@ def build_request(body):
         raise ValueError('media_resolution must be low, medium or high.')
     config = {
         'temperature': body.get('temperature', 0.2),
-        'maxOutputTokens': min(4096, max(1, int(body.get('max_tokens', 4096)))),
+        'maxOutputTokens': min(8192, max(1, int(body.get('max_tokens', 8192)))),
         'thinkingConfig': {'thinkingLevel': thinking},
         'mediaResolution': 'MEDIA_RESOLUTION_' + resolution.upper(),
     }
@@ -230,7 +231,7 @@ class Handler(BaseHTTPRequestHandler):
             request = urllib.request.Request(url, json.dumps(payload).encode(), {
                 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json',
             })
-            with urllib.request.urlopen(request, timeout=90) as upstream:
+            with urllib.request.urlopen(request, timeout=30) as upstream:
                 self.headers_for(200, 'text/event-stream')
                 self.end_headers()
                 started = True

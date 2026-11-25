@@ -24,7 +24,7 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(payload['systemInstruction']['parts'], [{'text': 'Translate'}])
         self.assertIn('inlineData', payload['contents'][0]['parts'][0])
         cfg = payload['generationConfig']
-        self.assertEqual(cfg['maxOutputTokens'], 4096)
+        self.assertEqual(cfg['maxOutputTokens'], 8192)
         self.assertEqual(cfg['thinkingConfig']['thinkingLevel'], 'MINIMAL')
         self.assertEqual(cfg['responseSchema']['propertyOrdering'], ['label'])
         self.assertNotIn('additionalProperties', cfg['responseSchema'])
@@ -42,6 +42,11 @@ class AdapterTests(unittest.TestCase):
     def test_hydrogen_alias_uses_low_thinking(self):
         model, payload = bridge.build_request({'model': 'gemini-4-hydrogen-low', 'messages': [{'role': 'user', 'content': 'Hi'}]})
         self.assertEqual(model, 'gemini-4-hydrogen')
+        self.assertEqual(payload['generationConfig']['thinkingConfig']['thinkingLevel'], 'LOW')
+
+    def test_neon_alias_uses_low_thinking(self):
+        model, payload = bridge.build_request({'model': 'gemini-4-neon-low', 'messages': [{'role': 'user', 'content': 'Hi'}]})
+        self.assertEqual(model, 'gemini-4-neon')
         self.assertEqual(payload['generationConfig']['thinkingConfig']['thinkingLevel'], 'LOW')
 
     def test_reject_remote_image_and_unknown_model(self):
