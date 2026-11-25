@@ -7,6 +7,7 @@ import sys
 
 sys.dont_write_bytecode = True
 
+sys.path.insert(0, str(pathlib.Path(__file__).parents[1]))   # the bridge imports bridge_accounts
 spec = importlib.util.spec_from_file_location('bridge', pathlib.Path(__file__).parents[1] / 'vertex_bridge.py')
 bridge = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bridge)

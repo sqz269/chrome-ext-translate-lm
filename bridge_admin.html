@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bridge accounts</title>
+<style>
+:root { color-scheme: light dark; --bg: #f5f6f8; --panel: #fff; --line: #d5d9e0; --fg: #1c1f24; --dim: #5b6470; --accent: #1463c4; --bad: #c0392b; --ok: #1e8449; }
+@media (prefers-color-scheme: dark) { :root { --bg: #15171b; --panel: #1f2329; --line: #343a44; --fg: #e8eaed; --dim: #9aa3af; --accent: #6ab0ff; --bad: #ff7b6b; --ok: #5fd08a; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, sans-serif; }
+main { max-width: 1000px; margin: 0 auto; padding: 16px; }
+h1 { font-size: 20px; margin: 4px 0 2px; } h2 { font-size: 16px; margin: 0 0 8px; }
+.dim { color: var(--dim); font-size: 13px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin: 14px 0; }
+button, input, select { font: inherit; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+button { cursor: pointer; } button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.danger { color: var(--bad); }
+.row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.users { display: grid; gap: 10px; }
+.user { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.user.off { opacity: .6; }
+.user h3 { margin: 0; font-size: 15px; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.meter { height: 8px; background: var(--line); border-radius: 4px; overflow: hidden; margin: 6px 0; }
+.meter i { display: block; height: 100%; background: var(--accent); } .meter i.full { background: var(--bad); }
+.models { display: flex; gap: 4px 12px; flex-wrap: wrap; font-size: 13px; }
+.models label { white-space: nowrap; }
+table { border-collapse: collapse; width: 100%; font-size: 13px; }
+th, td { text-align: right; padding: 4px 8px; border-bottom: 1px solid var(--line); } th:first-child, td:first-child { text-align: left; }
+.scroll { overflow-x: auto; }
+#token-box { border-color: var(--ok); }
+code { font: 13px ui-monospace, Consolas, monospace; word-break: break-all; }
+#error { color: var(--bad); }
+[hidden] { display: none !important; }
+</style>
+<main>
+  <h1>Bridge accounts</h1>
+  <div class="dim" id="service"></div>
+
+  <div class="card" id="login">
+    <h2>Owner token</h2>
+    <p class="dim">Paste the bridge's own token (the one in its token file). It stays in this tab only.</p>
+    <form class="row" id="login-form"><input id="owner" type="password" autocomplete="off" size="40" placeholder="Bridge token"><button class="primary">Open</button></form>
+  </div>
+  <p id="error" role="alert"></p>
+
+  <div id="app" hidden>
+    <div class="card" id="token-box" hidden>
+      <h2>Token for <span id="token-name"></span></h2>
+      <p class="dim">Shown once. Send both lines to your friend; they paste them into the extension popup (Endpoint and Bridge token) with a Vertex preset selected.</p>
+      <p>Endpoint: <code id="token-endpoint"></code><br>Bridge token: <code id="token-value"></code></p>
+      <div class="row"><button id="token-copy">Copy both</button><button id="token-done">Done</button></div>
+    </div>
+
+    <div class="card">
+      <h2>Friends</h2>
+      <div class="users" id="users"></div>
+      <p class="dim" id="empty" hidden>No friend accounts yet.</p>
+    </div>
+
+    <div class="card">
+      <h2>Add a friend</h2>
+      <form id="add">
+        <div class="row"><input id="add-name" placeholder="Name" maxlength="40" required>
+          <label>Daily requests <input id="add-cap" type="number" min="1" max="100000" value="300" style="width:7em"></label>
+          <label><input id="add-nocap" type="checkbox"> no limit</label></div>
+        <p class="dim" style="margin:8px 0 4px">Models they may use (a page takes 2 requests: one to find the text, one to translate):</p>
+        <div class="models" id="add-models"></div>
+        <p><button class="primary">Create and show token</button></p>
+      </form>
+    </div>
+
+    <div class="card">
+      <h2>Usage, last 14 days</h2>
+      <p class="dim">Requests per day (UTC). Costs are estimates from reported launch prices, not Google's invoice; "+" means a model with no known price was used.</p>
+      <div class="scroll"><table id="history"></table></div>
+    </div>
+    <p class="row"><button id="refresh">Refresh</button><button id="logout">Lock</button></p>
+  </div>
+</main>
+<script>
+'use strict';
+const $ = (id) => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => { const n = Object.assign(document.createElement(tag), props); n.append(...kids); return n; };
+let token = sessionStorage.getItem('lmt-owner') || '', S = null;
+
+async function api(path, body) {
+  const res = await fetch('/admin/api/' + path, { method: body ? 'POST' : 'GET', headers: { Authorization: 'Bearer ' + token, ...(body ? { 'Content-Type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(data.error?.message || data.error || 'HTTP ' + res.status), { status: res.status });
+  return data;
+}
+const fail = (e) => { $('error').textContent = e.message; if (e.status === 401) lock(); };
+function lock() { token = ''; sessionStorage.removeItem('lmt-owner'); $('app').hidden = true; $('login').hidden = false; }
+
+function totals(row) {
+  let cost = 0, unpriced = false, tin = 0, tout = 0;
+  for (const [m, v] of Object.entries(row?.models || {})) {
+    tin += v.prompt_tokens; tout += v.completion_tokens;
+    const p = S.prices[m];
+    if (p) cost += (v.prompt_tokens * p[0] + v.completion_tokens * p[1]) / 1e6; else if (v.completion_tokens) unpriced = true;
+  }
+  return { requests: row?.requests || 0, refused: row?.refused || 0, failed: row?.failed || 0, tin, tout, cost, unpriced };
+}
+const money = (t) => (t.cost || t.unpriced ? '$' + t.cost.toFixed(2) + (t.unpriced ? '+' : '') : '—');
+
+function modelBoxes(parent, selected, name) {
+  parent.replaceChildren(...S.models.map((m) => el('label', {}, el('input', { type: 'checkbox', value: m, name, checked: !selected || selected.includes(m) }), ' ' + m.replace('gemini-', ''))));
+}
+const picked = (parent) => { const all = [...parent.querySelectorAll('input')], on = all.filter((c) => c.checked).map((c) => c.value); return on.length === all.length ? null : on; };
+
+function userCard(u) {
+  const t = totals(S.usage[S.today]?.[u.id]);
+  const week = Object.keys(S.usage).sort().slice(-7).reduce((a, d) => { const x = totals(S.usage[d][u.id]); return { requests: a.requests + x.requests, cost: a.cost + x.cost, unpriced: a.unpriced || x.unpriced }; }, { requests: 0, cost: 0, unpriced: false });
+  const cap = u.daily_requests;
+  const card = el('div', { className: 'user' + (u.disabled ? ' off' : '') });
+  card.append(el('h3', {}, u.name, el('span', { className: 'dim' }, `${u.disabled ? 'switched off · ' : ''}today ${t.requests}${cap ? ' of ' + cap : ''} requests · ${money(t)}${t.refused ? ` · ${t.refused} refused` : ''} · 7 days: ${week.requests} requests, ${money(week)}`)));
+  if (cap) card.append(el('div', { className: 'meter' }, el('i', { className: t.requests >= cap ? 'full' : '', style: `width:${Math.min(100, 100 * t.requests / cap)}%` })));
+  const models = el('div', { className: 'models' }); modelBoxes(models, u.models, 'm-' + u.id);
+  const capIn = el('input', { type: 'number', min: 1, max: 100000, value: cap || '', placeholder: 'no limit', style: 'width:7em' });
+  const act = (fn) => async () => { $('error').textContent = ''; try { await fn(); await load(); } catch (e) { fail(e); } };
+  card.append(el('details', {}, el('summary', { className: 'dim' }, 'Edit'),
+    el('p', { className: 'dim', style: 'margin:6px 0 2px' }, 'Models'), models,
+    el('p', { className: 'row' }, el('label', {}, 'Daily requests ', capIn),
+      el('button', { onclick: act(async () => { const m = picked(models); if (m && !m.length) throw new Error('Pick at least one model.'); await api('users/' + u.id, { models: m, daily_requests: capIn.value ? Number(capIn.value) : null }); }) }, 'Save'),
+      el('button', { onclick: act(() => api('users/' + u.id, { disabled: !u.disabled })) }, u.disabled ? 'Switch on' : 'Switch off'),
+      el('button', { onclick: act(async () => { if (!confirm(`Replace ${u.name}'s token? The old one stops working at once.`)) return; showToken(u.name, (await api('users/' + u.id + '/rotate', {})).token); }) }, 'New token'),
+      el('button', { className: 'danger', onclick: act(async () => { if (confirm(`Delete ${u.name}? Their token stops working. Past usage stays in the table.`)) await api('users/' + u.id + '/delete', {}); }) }, 'Delete'))));
+  return card;
+}
+
+function render() {
+  $('service').textContent = `Project ${S.project} · location ${S.location} · day ${S.today} (UTC)`;
+  $('users').replaceChildren(...S.users.map(userCard));
+  $('empty').hidden = S.users.length > 0;
+  if (!$('add-models').children.length) modelBoxes($('add-models'), ['gemini-3.6-flash-minimal', 'gemini-4-carbon-low'].filter((m) => S.models.includes(m)), 'add');
+  const days = Object.keys(S.usage).sort().slice(-14).reverse();
+  const names = { owner: 'You (owner token)', ...Object.fromEntries(S.users.map((u) => [u.id, u.name])) };
+  const ids = [...new Set(['owner', ...S.users.map((u) => u.id), ...days.flatMap((d) => Object.keys(S.usage[d]))])];
+  const head = el('tr', {}, el('th', {}, 'Account'), ...days.map((d) => el('th', {}, d.slice(5))), el('th', {}, 'Total'), el('th', {}, 'Est. cost'));
+  const rows = ids.map((id) => {
+    const per = days.map((d) => totals(S.usage[d][id]));
+    const sum = per.reduce((a, x) => ({ requests: a.requests + x.requests, cost: a.cost + x.cost, unpriced: a.unpriced || x.unpriced }), { requests: 0, cost: 0, unpriced: false });
+    return el('tr', {}, el('td', {}, names[id] || `deleted (${id})`), ...per.map((x) => el('td', {}, x.requests ? String(x.requests) : '')), el('td', {}, String(sum.requests)), el('td', {}, money(sum)));
+  });
+  $('history').replaceChildren(head, ...rows);
+}
+async function load() { S = await api('state'); $('login').hidden = true; $('app').hidden = false; render(); }
+function showToken(name, value) {
+  $('token-name').textContent = name; $('token-value').textContent = value;
+  $('token-endpoint').textContent = location.origin + '/v1/chat/completions'; $('token-box').hidden = false; $('token-box').scrollIntoView({ block: 'center' });
+}
+$('login-form').onsubmit = async (e) => { e.preventDefault(); $('error').textContent = ''; token = $('owner').value.trim(); try { await load(); sessionStorage.setItem('lmt-owner', token); $('owner').value = ''; } catch (err) { fail(err); } };
+$('add').onsubmit = async (e) => {
+  e.preventDefault(); $('error').textContent = '';
+  try {
+    const models = picked($('add-models')); if (models && !models.length) throw new Error('Pick at least one model.');
+    const name = $('add-name').value;
+    const made = await api('users', { name, models, daily_requests: $('add-nocap').checked ? null : Number($('add-cap').value) });
+    $('add-name').value = ''; await load(); showToken(name, made.token);
+  } catch (err) { fail(err); }
+};
+$('token-copy').onclick = () => navigator.clipboard.writeText(`Endpoint: ${$('token-endpoint').textContent}\nBridge token: ${$('token-value').textContent}`);
+$('token-done').onclick = () => { $('token-value').textContent = ''; $('token-box').hidden = true; };
+$('refresh').onclick = () => load().catch(fail);
+$('logout').onclick = lock;
+if (token) load().catch(fail);
+</script>
+</html>

@@ -68,6 +68,17 @@ Calls are tagged by kind (`text`, `image`, `detect`, `batch`) so the two-pass ho
 - **Image fetching** — done from the service worker to bypass page CSP; requires `<all_urls>` host permission
 - **Box positioning** — viewport layers follow image bounds on scroll, resize, and layout shifts; boxes use normalized CSS percentages. Cropped/object-fit images and rotated images may need additional alignment support.
 
+## Sharing the bridge with friends
+
+Start the bridge with `--token-file` and `--data-dir FOLDER`. The token in the token file becomes the owner token, and the bridge serves an accounts page at `/admin` (same address as the bridge, for example `https://your-host:8443/admin`). Open it and paste the owner token.
+
+- **Add a friend:** a name, the models they may use, and a daily request limit (a page takes two requests). The page shows their token once, with the endpoint to paste into the extension popup.
+- **Manage:** change models or the limit, switch an account off, issue a new token, or delete it. Each takes effect on the next request.
+- **Usage:** requests and tokens per account and day (UTC), with a cost estimate from reported launch prices. No request content is ever stored.
+- **What a friend sees at a limit:** the request fails with the reason ("Daily limit reached…", "may not use…"). Requests that fail at Google still count toward the limit.
+
+Files: `bridge_accounts.py` and `bridge_admin.html` must sit beside `vertex_bridge.py`. Tokens are stored only as SHA-256 hashes in `FOLDER/accounts.json`. Friend tokens can never open the accounts page, and it is off entirely without `--data-dir`. Everything a friend translates is sent to Google under the owner's project.
+
 ## Development
 
 The extension has no build step and no runtime dependencies; `package.json` only holds dev tooling. `node_modules/` sits in the extension folder and Chrome ignores it.

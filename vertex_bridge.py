@@ -3,11 +3,15 @@
 Local use (default): listens on 127.0.0.1 and accepts only loopback Host headers and Chrome-extension origins.
 Remote use (e.g. behind `tailscale serve`): add --allow-host for the public name and --token-file so every
 request must carry `Authorization: Bearer <token>`.
+Sharing with friends: add --data-dir. The token file's token becomes the owner token; /admin (a page served
+by this bridge, opened with the owner token) makes per-friend tokens with model allowlists and daily caps and
+shows usage counts. See bridge_accounts.py.
 """
 import argparse
 import base64
 import hmac
 import json
+import pathlib
 import re
 import shutil
 import subprocess
@@ -16,6 +20,8 @@ import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from bridge_accounts import OWNER, Accounts
 
 MODELS = {
     'gemini-3.6-flash-minimal': ('gemini-3.6-flash', 'MINIMAL'),
@@ -26,6 +32,10 @@ MODELS = {
     'gemini-4-neon-low': ('gemini-4-neon', 'LOW'),  # Nor does Neon.
 }
 MAX_BODY = 20 * 1024 * 1024
+# USD per million tokens (input, output) for the admin page's estimate: reported launch prices, unverified
+# with Google. Models without an entry are shown as unpriced.
+PRICES = {'gemini-3.6-flash-minimal': (0.75, 3.75), 'gemini-3.8-flash-low': (0.75, 3.75),
+          'gemini-4-argon-low': (2, 10), 'gemini-4-carbon-low': (2, 10)}
 
 
 class Credentials:
@@ -170,6 +180,16 @@ def host_permitted(host, port, extra_hosts):
     return host in (f'127.0.0.1:{port}', f'localhost:{port}') or host in extra_hosts
 
 
+def origin_permitted(origin, host, admin=False):
+    """Requests with no Origin (the extension's background worker, scripts) pass. Extension pages may call the
+    API but not the admin routes; the admin page may call only its own origin's admin routes."""
+    if not origin:
+        return True
+    if re.fullmatch(r'chrome-extension://[a-p]{32}', origin):
+        return not admin
+    return admin and origin in (f'http://{host}', f'https://{host}')
+
+
 def token_ok(header, token):
     """True when no token is configured, or the Authorization header carries it (constant-time compare)."""
     if not token:
@@ -194,14 +214,20 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass  # Do not log user content, request headers, or credentials.
 
-    def permitted(self):
-        origin = self.headers.get('Origin', '')
+    def permitted(self, admin=False):
         host = self.headers.get('Host', '')
-        return host_permitted(host, self.server.server_port, self.server.extra_hosts) and (
-            not origin or re.fullmatch(r'chrome-extension://[a-p]{32}', origin) is not None)
+        return host_permitted(host, self.server.server_port, self.server.extra_hosts) and origin_permitted(
+            self.headers.get('Origin', ''), host, admin)
 
-    def authorized(self):
-        return token_ok(self.headers.get('Authorization'), self.server.token)
+    def principal(self):
+        """-> 'owner', a friend's account id, or None when the request carries no valid token."""
+        header = self.headers.get('Authorization')
+        if token_ok(header, self.server.token):
+            return OWNER
+        scheme, _, value = (header or '').partition(' ')
+        if self.server.accounts and scheme.lower() == 'bearer':
+            return self.server.accounts.find(value.strip())
+        return None
 
     def headers_for(self, status, mime):
         self.send_response(status)
@@ -228,26 +254,83 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        if self.path.split('?')[0].startswith('/admin'):
+            return self.admin('GET')
         if not self.permitted():
             return self.reply(403, {'error': 'Origin or host not allowed.'})
-        if not self.authorized():
+        who = self.principal()
+        if who is None:
             return self.reply(401, {'error': {'message': 'Missing or wrong bridge token.'}})
         if self.path == '/health':
             return self.reply(200, {'service': 'lm-translate-vertex', 'project': self.server.project, 'location': self.server.location})
         if self.path == '/v1/models':
-            return self.reply(200, {'object': 'list', 'data': [{'id': m, 'object': 'model'} for m in MODELS]})
+            models = self.server.accounts.allowed_models(who) if self.server.accounts else list(MODELS)
+            return self.reply(200, {'object': 'list', 'data': [{'id': m, 'object': 'model'} for m in models]})
         self.reply(404, {'error': 'Route not found.'})
 
+    def admin(self, method):
+        """The accounts page and its API. Only with --data-dir and a token file; the API needs the owner token."""
+        accounts, path = self.server.accounts, self.path.split('?')[0].rstrip('/')
+        if not accounts or not self.server.token:
+            return self.reply(404, {'error': 'Accounts are off. Start the bridge with --data-dir and --token-file.'})
+        if not self.permitted(admin=True):
+            return self.reply(403, {'error': 'Origin or host not allowed.'})
+        if method == 'GET' and path == '/admin':
+            page = (pathlib.Path(__file__).resolve().parent / 'bridge_admin.html').read_bytes()
+            self.headers_for(200, 'text/html; charset=utf-8')
+            self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'")
+            self.send_header('Referrer-Policy', 'no-referrer')
+            self.end_headers()
+            return self.wfile.write(page)
+        if not path.startswith('/admin/api/'):
+            return self.reply(404, {'error': 'Route not found.'})
+        if not token_ok(self.headers.get('Authorization'), self.server.token):
+            return self.reply(401, {'error': {'message': 'Missing or wrong owner token.'}})
+        parts = path[len('/admin/api/'):].split('/')
+        try:
+            if method == 'GET' and parts == ['state']:
+                return self.reply(200, {**accounts.state(), 'prices': PRICES, 'project': self.server.project, 'location': self.server.location})
+            if method != 'POST' or parts[0] != 'users' or len(parts) > 3:
+                return self.reply(404, {'error': 'Route not found.'})
+            if self.headers.get_content_type() != 'application/json':
+                return self.reply(415, {'error': 'Use application/json.'})
+            length = int(self.headers.get('Content-Length', '0'))
+            if not 0 < length <= 10000:
+                return self.reply(413, {'error': 'Request too large.'})
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError('Send a JSON object.')
+            if len(parts) == 1:
+                uid, token = accounts.create(body)
+                return self.reply(200, {'id': uid, 'token': token})
+            if len(parts) == 2:
+                accounts.update(parts[1], body)
+                return self.reply(200, {'ok': True})
+            if parts[2] == 'rotate':
+                return self.reply(200, {'token': accounts.rotate(parts[1])})
+            if parts[2] == 'delete':
+                accounts.delete(parts[1])
+                return self.reply(200, {'ok': True})
+            self.reply(404, {'error': 'Route not found.'})
+        except KeyError:
+            self.reply(404, {'error': 'No such account.'})
+        except (ValueError, TypeError) as error:
+            self.reply(400, {'error': {'message': str(error)}})
+
     def do_POST(self):
+        if self.path.split('?')[0].startswith('/admin'):
+            return self.admin('POST')
         if not self.permitted():
             return self.reply(403, {'error': 'Origin or host not allowed.'})
-        if not self.authorized():
+        who = self.principal()
+        if who is None:
             return self.reply(401, {'error': {'message': 'Missing or wrong bridge token.'}})
         if self.path != '/v1/chat/completions':
             return self.reply(404, {'error': 'Route not found.'})
         if self.headers.get_content_type() != 'application/json':
             return self.reply(415, {'error': 'Use application/json.'})
         started = False
+        accounts, counted, alias, usage, ok = self.server.accounts, False, None, {}, False
         try:
             length = int(self.headers.get('Content-Length', '0'))
             if not 0 < length <= MAX_BODY:
@@ -256,6 +339,13 @@ class Handler(BaseHTTPRequestHandler):
             if body.get('stream') is not True:
                 raise ValueError('This bridge requires stream:true.')
             model, payload = build_request(body)
+            alias = body.get('model', 'gemini-3.6-flash-minimal')
+            if accounts:
+                # 403, not 429: the extension retries 429s, and a cap or a disallowed model will not clear by waiting.
+                refused = accounts.begin(who, alias)
+                if refused:
+                    return self.reply(403, {'error': {'message': refused}})
+                counted = True
             url = f'https://aiplatform.googleapis.com/v1/projects/{self.server.project}/locations/{self.server.location}/publishers/google/models/{model}:streamGenerateContent?alt=sse'
             with open_vertex(url, payload, self.server.credentials) as upstream:
                 self.headers_for(200, 'text/event-stream')
@@ -264,7 +354,7 @@ class Handler(BaseHTTPRequestHandler):
                 def send(value):
                     self.wfile.write(('data: ' + json.dumps(value) + '\n\n').encode())
                     self.wfile.flush()
-                usage, finish, blocked = {}, None, None
+                finish, blocked = None, None
                 for raw in upstream:
                     if not raw.startswith(b'data:'):
                         continue
@@ -282,6 +372,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise RuntimeError(incomplete_message(blocked, finish))
                 send({'model': model, 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'length' if finish == 'MAX_TOKENS' else 'stop'}], 'usage': usage_openai(usage)})
                 self.wfile.write(b'data: [DONE]\n\n')
+                ok = True
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as error:
@@ -298,6 +389,9 @@ class Handler(BaseHTTPRequestHandler):
                     self.reply(400 if isinstance(error, (ValueError, KeyError, TypeError)) else 502, {'error': {'message': message}})
             except (BrokenPipeError, ConnectionResetError):
                 pass
+        finally:
+            if counted:
+                accounts.finish(who, alias, usage_openai(usage) if usage else None, ok)
 
 
 def main():
@@ -308,6 +402,8 @@ def main():
     parser.add_argument('--allow-host', action='append', default=[], metavar='HOST[:PORT]',
                         help='extra Host header to accept, e.g. the tailscale serve name (repeatable)')
     parser.add_argument('--token-file', help='require Authorization: Bearer <token>, read from this file')
+    parser.add_argument('--data-dir', help='turn on friend accounts and the /admin page; accounts and usage counts '
+                        'are kept in this folder (needs --token-file, whose token becomes the owner token)')
     parser.add_argument('--auth', choices=('adc', 'gcloud-user'), default='adc',
                         help='Google credentials: application-default login (default) or the gcloud CLI account')
     args = parser.parse_args()
@@ -324,7 +420,13 @@ def main():
             server.token = f.read().strip()
         if len(server.token) < 16:
             parser.error('The bridge token must be at least 16 characters.')
-    print(f'Vertex bridge on 127.0.0.1:{args.port}; project={args.project}; location={args.location}', flush=True)
+    server.accounts = None
+    if args.data_dir:
+        if not server.token:
+            parser.error('--data-dir needs --token-file: the owner token protects the admin page.')
+        server.accounts = Accounts(args.data_dir, MODELS)
+    print(f'Vertex bridge on 127.0.0.1:{args.port}; project={args.project}; location={args.location}'
+          + ('; friend accounts on, admin page at /admin' if server.accounts else ''), flush=True)
     server.serve_forever()
 
 
