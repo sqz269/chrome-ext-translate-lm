@@ -60,7 +60,41 @@
     <div class="bar"><div id="bar-fill"></div></div>
     <span id="status-text">Reading gallery…</span>
     <span id="status-cost" class="muted"></span>
+    <button id="stats-toggle" class="stats-btn" type="button" hidden aria-expanded="false" aria-controls="stats-panel"></button>
   </div>
+  <section id="stats-panel" class="stats-panel" hidden aria-label="Request latency and failure statistics">
+    <div class="stats-head">
+      <strong id="stats-summary">No requests yet.</strong>
+      <div class="stats-actions">
+        <label class="check small"><input id="stats-fail-only" type="checkbox"> Failures only</label>
+        <button id="stats-clear" type="button">Reset</button>
+      </div>
+    </div>
+    <div class="stats-grid">
+      <div class="stats-box">
+        <div class="muted small">By model</div>
+        <div class="stats-scroll">
+          <table class="stats-table">
+            <thead>
+              <tr><th>Model</th><th>Calls</th><th>OK</th><th>Fail</th><th>Fail %</th><th>Fallback</th><th title="Time to first token (average / 95th percentile)">TTFT avg / p95</th><th title="Total request duration (average / 95th percentile)">Total avg / p95</th></tr>
+            </thead>
+            <tbody id="stats-models"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="stats-box">
+        <div class="muted small">Recent requests</div>
+        <div class="stats-scroll">
+          <table class="stats-table">
+            <thead>
+              <tr><th>Page</th><th>Kind</th><th>Model</th><th>TTFT</th><th>Total</th><th>Result</th></tr>
+            </thead>
+            <tbody id="stats-recent"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
   <div id="alert" class="alert" hidden></div>
 
   <main id="pages" aria-label="Pages"></main>

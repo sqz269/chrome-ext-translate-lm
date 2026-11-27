@@ -52,12 +52,14 @@ const S = {
   feedback: new Map(),  // "n/i" → feedback record
   run: null,
   usage: { prompt: 0, completion: 0, cost: 0, priced: true },
+  stats: { calls: [], open: false, failOnly: false },
   inspector: null
 };
 try {
   S.mode = localStorage.getItem('lmt-reader-mode') || 'typeset';
   S.script = localStorage.getItem('lmt-reader-script') === '1';
   S.pinStatus = localStorage.getItem('lmt-reader-pin') === '1';
+  S.stats.open = localStorage.getItem('lmt-reader-stats') === '1';
   S.sfxMode = localStorage.getItem('lmt-reader-sfx') || 'label';
   const w = localStorage.getItem('lmt-reader-width');
   if (w) $('width').value = w;
@@ -806,6 +808,7 @@ async function fetchPage(p, signal) {
 function progressFor(p, previous = []) {
   let label = '', note = '';
   return (ev) => {
+    if (ev.type === 'stat' && ev.call) { recordCall({ ...ev.call, page: p.n }); return; }
     if (ev.type === 'stage') { label = ev.stage; note = ''; }
     if (ev.type === 'note') note = ev.note;
     if (ev.type !== 'stage' && ev.type !== 'note') return;
@@ -937,6 +940,110 @@ function addUsage(u) {
   refreshStatus();
 }
 
+// ─── Request latency and failure statistics ──────────────────────────────────
+function percentile(sorted, p) {
+  if (!sorted.length) return null;
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1));
+  return sorted[idx];
+}
+
+function summarizeCalls(calls) {
+  const aggregate = (list) => {
+    const total = list.length;
+    const ok = list.filter((c) => c.ok).length;
+    const failed = total - ok;
+    const fallbacks = list.filter((c) => c.fallback).length;
+    const ttfts = list.filter((c) => c.ok && Number.isFinite(c.ttft)).map((c) => c.ttft).sort((a, b) => a - b);
+    const durs = list.filter((c) => c.ok && Number.isFinite(c.ms)).map((c) => c.ms).sort((a, b) => a - b);
+    const avg = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+    return {
+      total, ok, failed, fallbacks,
+      failRate: total ? failed / total : 0,
+      ttftAvg: avg(ttfts), ttftP50: percentile(ttfts, 0.5), ttftP95: percentile(ttfts, 0.95),
+      msAvg: avg(durs), msP50: percentile(durs, 0.5), msP95: percentile(durs, 0.95)
+    };
+  };
+  const byModelMap = new Map();
+  for (const c of calls) {
+    const key = (c.model || 'unknown').replace(/-(?:low|minimal)$/, '');
+    let arr = byModelMap.get(key);
+    if (!arr) { arr = []; byModelMap.set(key, arr); }
+    arr.push(c);
+  }
+  const byModel = [...byModelMap.entries()]
+    .map(([model, list]) => ({ model, ...aggregate(list) }))
+    .sort((a, b) => b.total - a.total || a.model.localeCompare(b.model));
+  return { overall: aggregate(calls), byModel };
+}
+
+const fmtLat = (ms) => (ms == null ? '—' : ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`);
+const fmtPair = (avg, p95) => (avg == null ? '—' : `${fmtLat(avg)} / ${fmtLat(p95)}`);
+const shortModel = (m) => (m ? m.replace(/^gemini-/, '') : 'unknown');
+
+function recordCall(call) {
+  S.stats.calls.push(call);
+  if (S.stats.calls.length > 500) S.stats.calls.shift();
+  renderStats();
+}
+
+function renderStats() {
+  const toggle = $('stats-toggle');
+  const panel = $('stats-panel');
+  const calls = S.stats.calls;
+  if (!calls.length) {
+    toggle.hidden = true;
+    panel.hidden = true;
+    toggle.setAttribute('aria-expanded', 'false');
+    stickyTop();
+    return;
+  }
+  const { overall, byModel } = summarizeCalls(calls);
+  const pill = [`${overall.total} req`];
+  if (overall.failed) pill.push(`${overall.failed} fail`);
+  if (overall.fallbacks) pill.push(`${overall.fallbacks} fallback`);
+  if (overall.ttftAvg != null) pill.push(`TTFT ${fmtLat(overall.ttftAvg)}`);
+  if (overall.msAvg != null) pill.push(`avg ${fmtLat(overall.msAvg)}`);
+  toggle.textContent = `${pill.join(' · ')} ${S.stats.open ? '▴' : '▾'}`;
+  toggle.classList.toggle('has-fail', overall.failed > 0);
+  toggle.hidden = false;
+  toggle.setAttribute('aria-expanded', String(S.stats.open));
+  panel.hidden = !S.stats.open;
+  if (!S.stats.open) { stickyTop(); return; }
+
+  const pct = overall.total ? `${Math.round(overall.failRate * 100)}%` : '0%';
+  $('stats-summary').textContent =
+    `${overall.total} requests (${overall.ok} ok, ${overall.failed} failed · ${pct}` +
+    `${overall.fallbacks ? `, ${overall.fallbacks} via fallback` : ''})` +
+    ` · TTFT avg ${fmtLat(overall.ttftAvg)} / p95 ${fmtLat(overall.ttftP95)}` +
+    ` · Total avg ${fmtLat(overall.msAvg)} / p95 ${fmtLat(overall.msP95)}`;
+
+  $('stats-models').replaceChildren(...byModel.map((m) =>
+    h('tr', { class: m.failed ? 'err' : '' },
+      h('td', { title: m.model, text: shortModel(m.model) }),
+      h('td', { text: String(m.total) }),
+      h('td', { text: String(m.ok) }),
+      h('td', { text: String(m.failed) }),
+      h('td', { text: `${Math.round(m.failRate * 100)}%` }),
+      h('td', { text: String(m.fallbacks) }),
+      h('td', { text: fmtPair(m.ttftAvg, m.ttftP95) }),
+      h('td', { text: fmtPair(m.msAvg, m.msP95) })
+    )
+  ));
+
+  const recent = [...calls].reverse().filter((c) => !S.stats.failOnly || !c.ok).slice(0, 40);
+  $('stats-recent').replaceChildren(...(recent.length ? recent.map((c) =>
+    h('tr', { class: !c.ok ? 'err' : c.fallback ? 'fb' : '', title: c.error || '' },
+      h('td', { text: c.page ? `p${c.page}` : '—' }),
+      h('td', { text: c.kind || '?' }),
+      h('td', { title: c.model || '' }, shortModel(c.model), c.fallback ? h('span', { class: 'stats-tag', text: 'fb' }) : null),
+      h('td', { text: fmtLat(c.ttft) }),
+      h('td', { text: fmtLat(c.ms) }),
+      h('td', { class: 'msg', text: c.ok ? 'OK' : (c.error || 'Error').replace(/\s+/g, ' ').slice(0, 80) })
+    )
+  ) : [h('tr', {}, h('td', { colspan: '6', class: 'muted msg', text: S.stats.failOnly ? 'No failed requests.' : 'No requests yet.' }))]));
+  stickyTop();
+}
+
 function controls(running) {
   $('start').disabled = running || !!S.stale;
   $('pause').disabled = !running;
@@ -1024,6 +1131,13 @@ $('pause').onclick = () => {
 };
 $('cancel').onclick = () => S.run?.ctl.abort();
 $('export').onclick = exportJson;
+$('stats-toggle').onclick = () => {
+  S.stats.open = !S.stats.open;
+  try { localStorage.setItem('lmt-reader-stats', S.stats.open ? '1' : '0'); } catch {}
+  renderStats();
+};
+$('stats-fail-only').onchange = () => { S.stats.failOnly = $('stats-fail-only').checked; renderStats(); };
+$('stats-clear').onclick = () => { S.stats.calls = []; renderStats(); };
 try { $('memory').checked = localStorage.getItem('lmt-reader-memory') !== '0'; } catch { /* default on */ }
 $('memory').onchange = () => { try { localStorage.setItem('lmt-reader-memory', $('memory').checked ? '1' : '0'); } catch {} };
 $('sfx').value = S.sfxMode;

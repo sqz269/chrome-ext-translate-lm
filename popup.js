@@ -9,13 +9,14 @@ const DEFAULTS = {
   detectPrompt: "Locate and transcribe all visible text in this Japanese manga page. Return one region per complete speech bubble, caption block, title block, or sound effect. Keep all columns in the same speech bubble together in Japanese reading order (right to left). Do not split a bubble into individual columns or characters. Use tight rectangular bounds around the text, not the balloon border. Transcribe exactly; do not translate, complete obscured text, or invent characters. Return ONLY a JSON array of objects with box_2d: [ymin, xmin, ymax, xmax] in coordinates normalized to 0-1000, and label: the complete text for that region.",
   gemmaVllm: true,
   gemmaImageVerification: true,
+  autoFallback: true,
   imageInTranslatePass: false,
   tryPrefixCache: false,
   preemptiveCors: false
 };
 
 const textFields = ["endpoint", "model", "targetLang", "systemPrompt", "detectPrompt"];
-const boolFields = ["gemmaVllm", "gemmaImageVerification", "imageInTranslatePass", "tryPrefixCache", "preemptiveCors"];
+const boolFields = ["gemmaVllm", "gemmaImageVerification", "autoFallback", "imageInTranslatePass", "tryPrefixCache", "preemptiveCors"];
 
 // The bridge token and the last Vertex bridge address are kept per device (chrome.storage.local), not synced.
 const LOCAL_BRIDGE = 'http://127.0.0.1:8001/v1/chat/completions';

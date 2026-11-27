@@ -141,6 +141,7 @@ The reader translates a whole e-hentai gallery in its own extension tab. Open it
   - **Width** sets the page size.
   - **Script** shows each page's numbered translations beside it, with the Japanese under each line. The list sticks while its page is on screen and scrolls on its own when long. Hovering a line highlights its region on the page, and the reverse. Narrow windows put the script under the page.
   - **Pin progress** keeps the progress bar visible under the controls while you scroll.
+  - **Request stats** appear in the status bar as requests run (count, failures, fallbacks, average TTFT and total latency). Click the pill to expand per-model latency/failure tables (avg and p95) and a live log of recent requests with a Failures-only filter.
 - **Click any region** to see the Japanese (detected and image-checked). Mark it **Good** or **Wrong**, or **Edit** it into a correction. Corrections replace the shown text, and feedback is tied to that translation of the page.
 - **Export** downloads JSON: gallery metadata, glossary, and each region's box, OCR, checked source, translation and your rating or correction. No image data.
 
@@ -162,6 +163,7 @@ On the 10 eval-v2 pages where Flash translators wrote 彩葉 as "Ayaha", a re-ru
 
 **Reliability**
 - In the reader, provider capacity errors (429, Resource exhausted, 503, bridge timeout) are retried 3 times, after 15, 30 and 45 s.
+- **Automatic Vertex model fallback** (`fallback.js`, on by default in the popup): when a stronger Vertex model fails transiently (429, 5xx, timeout, output limit, empty response, or a model blocked on a friend account), the extension immediately falls back down the ladder (`neon` / `argon` → `carbon` → `3.8-flash` → `3.6-flash`). After repeated recent failures on a model (2+ failures within 5 minutes, or 3 consecutive failures), it hedges speculatively by starting the next healthy weaker model concurrently (after a short head-start, or immediately on 3+ consecutive failures) and cancels the losing request once a result arrives. Auth errors, offline servers, cancellations, and content-policy blocks do not trigger fallback.
 - A dropped connection to the model server is retried once after 2 s. If the server is down, the run stops with a message.
 - If the verify output fails validation, it is retried once, from the reader and the context menu alike. In eval-v2 this happened on 2 of 125 pages, and a replay fixed both.
 - A Google policy block shows on that page as "Blocked by the provider's content policy", and the run continues. The bridge now reports `promptFeedback.blockReason` and policy finish reasons, instead of "no complete answer".

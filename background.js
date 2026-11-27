@@ -1,4 +1,5 @@
 // LM Translate — background service worker (MV3)
+importScripts('fallback.js');
 
 const DEFAULTS = {
   provider: "custom",
@@ -13,6 +14,9 @@ const DEFAULTS = {
   detectPrompt: "Locate and transcribe all visible text in this Japanese manga page. Return one region per complete speech bubble, caption block, title block, or sound effect. Keep all columns in the same speech bubble together in Japanese reading order (right to left). Do not split a bubble into individual columns or characters. Use tight rectangular bounds around the text, not the balloon border. Transcribe exactly; do not translate, complete obscured text, or invent characters. Return ONLY a JSON array of objects with box_2d: [ymin, xmin, ymax, xmax] in coordinates normalized to 0-1000, and label: the complete text for that region.",
   gemmaVllm: true,
   gemmaImageVerification: true,
+  // Automatically fall back to weaker Vertex models on failure, and start a concurrent
+  // hedged fallback request when a model shows a recent pattern of failures.
+  autoFallback: true,
   // If true, the batch-translate pass also receives the image so the model
   // can use visual context (e.g. "売" on a button vs a sign). Costs more
   // prompt tokens; quality gain depends on the model.
@@ -285,10 +289,11 @@ function describeConfig(cfg) {
   };
 }
 
-// Streams internally so we can measure TTFT. Returns the assembled string.
-// opts.kind tags the stat record ("text" | "image" | "detect" | "batch").
-async function callLM(messages, opts = {}) {
-  const cfg = await getSettings();
+// Per-model recent failure tracker for automatic fallback and speculative hedging.
+const modelHealth = Fallback.createTracker();
+
+// Execute a single streaming call against `model`.
+async function callLMOnce(cfg, model, messages, opts = {}) {
   const body = {
     messages,
     temperature: 0.2,
@@ -305,8 +310,7 @@ async function callLM(messages, opts = {}) {
     body.seed = 0;
     body.mm_processor_kwargs = { max_soft_tokens: 1120 };
   }
-  if (cfg.model) body.model = cfg.model;
-  if (TRANSLATE_MODEL[cfg.provider] && opts.kind !== 'detect') body.model = TRANSLATE_MODEL[cfg.provider];
+  if (model) body.model = model;
   if (cfg.provider?.startsWith('vertex')) body.max_tokens = opts.kind === 'text' ? 2048 : 8192;
   if (opts.responseFormat) body.response_format = opts.responseFormat;
 
@@ -318,7 +322,8 @@ async function callLM(messages, opts = {}) {
     total: null,
     promptTokens: null,
     completionTokens: null,
-    model: null,
+    model: model || null,
+    fallback: !!opts.isFallback,
     ok: false,
     error: null
   };
@@ -359,13 +364,13 @@ async function callLM(messages, opts = {}) {
       throw new Error(`Inference server HTTP ${res.status}: ${txt.slice(0, 200)}`);
     }
 
-    const { content, ttft, usage, model, finishReason } = await readSSE(res.body, t0, live);
+    const { content, ttft, usage, model: respModel, finishReason } = await readSSE(res.body, t0, live);
 
     stat.ttft = ttft;
     stat.total = performance.now() - t0;
     stat.promptTokens = usage?.prompt_tokens ?? null;
     stat.completionTokens = usage?.completion_tokens ?? null;
-    stat.model = model;
+    stat.model = respModel || model || null;
     stat.reasoningTokens = usage?.completion_tokens_details?.reasoning_tokens ?? null;
     if (finishReason === 'length') throw new Error('The response reached its output limit. Try a smaller image or selection.');
     if (!content) throw new Error('The model returned no translation.');
@@ -390,9 +395,40 @@ async function callLM(messages, opts = {}) {
     throw err;
   } finally {
     if (progressTimer) clearInterval(progressTimer);
-    recordStat(stat);
-    opts.onStat?.(stat);
+    if (!opts.isSuppressed?.()) {
+      recordStat(stat);
+      opts.onStat?.(stat);
+    }
   }
+}
+
+// Streams internally so we can measure TTFT. Returns the assembled string.
+// opts.kind tags the stat record ("text" | "image" | "detect" | "batch").
+async function callLM(messages, opts = {}) {
+  const cfg = await getSettings();
+  let model = cfg.model || '';
+  if (TRANSLATE_MODEL[cfg.provider] && opts.kind !== 'detect') model = TRANSLATE_MODEL[cfg.provider];
+
+  if (cfg.autoFallback && cfg.provider?.startsWith('vertex') && model) {
+    const chain = Fallback.chainFor(model);
+    if (chain.length > 1) {
+      return Fallback.run({
+        chain,
+        tracker: modelHealth,
+        signal: opts.signal,
+        onNote: opts.onNote,
+        onProgress: opts.onProgress,
+        call: (candidate, attempt) => callLMOnce(cfg, candidate, messages, {
+          ...opts,
+          isFallback: candidate !== chain[0],
+          signal: attempt.signal,
+          onProgress: attempt.onProgress,
+          isSuppressed: attempt.isSuppressed
+        })
+      });
+    }
+  }
+  return callLMOnce(cfg, model, messages, opts);
 }
 
 // Parse an OpenAI-style SSE stream. Returns { content, ttft, usage, model }.
@@ -474,7 +510,7 @@ async function translateText(text, opts = {}) {
       { role: "system", content: sys },
       { role: "user", content: text }
     ],
-    { kind: "text", onProgress: opts.onProgress }
+    { kind: "text", onProgress: opts.onProgress, onNote: opts.onNote }
   );
 }
 
@@ -506,7 +542,7 @@ async function translateImage(srcUrl, opts = {}) {
         }
       ]
     }
-  ], { kind: "image", onProgress: opts.onProgress });
+  ], { kind: "image", onProgress: opts.onProgress, onNote: opts.onNote });
 }
 
 // ─── Grounded image translation (Gemma-style box_2d) ─────────────────────────
@@ -614,6 +650,7 @@ async function detectRegions(dataUrl, cfg, opts = {}) {
     {
       kind: "detect",
       onProgress: opts.onProgress,
+      onNote: opts.onNote,
       onStat: opts.onStat,
       signal: opts.signal,
       responseFormat: DETECT_SCHEMA
@@ -731,7 +768,7 @@ async function verifyImageRegions(detected, cfg, dataUrl, opts = {}) {
   const raw = await callLM([{ role: "user", content: [
     { type: "image_url", image_url: { url: dataUrl } },
     { type: "text", text: prompt + contextBlock(opts.context) + "\nRegions: " + JSON.stringify(detected.map((r, i) => ({ id: i + 1, box_2d: r.box_2d, ocr: r.label }))) }
-  ] }], { kind: "verify-image", responseFormat: placed ? VERIFY_SCHEMA_PLACEMENT : VERIFY_SCHEMA, onProgress: opts.onProgress, onStat: opts.onStat, signal: opts.signal });
+  ] }], { kind: "verify-image", responseFormat: placed ? VERIFY_SCHEMA_PLACEMENT : VERIFY_SCHEMA, onProgress: opts.onProgress, onNote: opts.onNote, onStat: opts.onStat, signal: opts.signal });
   const regions = validateVerifiedRegions(raw, detected.length);
   // A bad or missing placement never fails the page; the reader falls back to its pixel check.
   if (placed) for (const r of regions) if (!PLACEMENTS.includes(r.placement)) r.placement = null;
@@ -814,7 +851,7 @@ async function translateBatch(labels, cfg, dataUrl, opts = {}) {
     kind = "batch";
   }
 
-  const raw = await callLM(messages, { kind, onProgress: opts.onProgress, onStat: opts.onStat, signal: opts.signal });
+  const raw = await callLM(messages, { kind, onProgress: opts.onProgress, onNote: opts.onNote, onStat: opts.onStat, signal: opts.signal });
 
   const parts = raw.split(SEG).map((s) => s.trim());
 
@@ -1049,7 +1086,20 @@ chrome.runtime.onConnect?.addListener((port) => {
         onStat: (s) => {
           usage.prompt += s.promptTokens || 0;
           usage.completion += s.completionTokens || 0;
-          usage.calls.push({ kind: s.kind, model: s.model, ms: Math.round(s.total || 0), ok: s.ok, prompt: s.promptTokens, completion: s.completionTokens });
+          const call = {
+            kind: s.kind,
+            model: s.model,
+            ms: Math.round(s.total || 0),
+            ttft: s.ttft != null ? Math.round(s.ttft) : null,
+            ok: s.ok,
+            fallback: !!s.fallback,
+            error: s.error || null,
+            prompt: s.promptTokens,
+            completion: s.completionTokens,
+            ts: s.ts || Date.now()
+          };
+          usage.calls.push(call);
+          send({ type: 'stat', call });
         }
       };
       const ms = () => Math.round(performance.now() - t0);
