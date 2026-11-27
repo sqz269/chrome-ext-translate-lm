@@ -29,16 +29,28 @@ MAX_BODY = 20 * 1024 * 1024
 
 
 class Credentials:
-    """Google access tokens from the gcloud CLI, cached for 50 minutes.
+    """Google access tokens from the gcloud CLI, cached for 5 minutes.
+
+    gcloud caches tokens locally until near expiry; a short bridge TTL avoids
+    holding an almost-expired token returned by gcloud past its real expiry,
+    and 401 responses invalidate the cache and retry once.
 
     mode 'adc' uses application-default credentials (gcloud auth application-default login);
     mode 'gcloud-user' uses the CLI's own signed-in account (gcloud auth login).
     """
+    TTL = 300
+
     def __init__(self, mode='adc'):
         self.token = None
         self.expires = 0
         self.lock = threading.Lock()
         self.command = ['auth', 'application-default', 'print-access-token'] if mode == 'adc' else ['auth', 'print-access-token']
+
+    def invalidate(self, bad_token=None):
+        with self.lock:
+            if bad_token is None or self.token == bad_token:
+                self.token = None
+                self.expires = 0
 
     def get(self):
         with self.lock:
@@ -56,8 +68,26 @@ class Credentials:
                 raise RuntimeError('Google authentication failed. Run gcloud auth application-default login '
                                    '(or gcloud auth login with --auth gcloud-user).')
             self.token = proc.stdout.strip()
-            self.expires = time.monotonic() + 3000
+            self.expires = time.monotonic() + self.TTL
             return self.token
+
+
+def open_vertex(url, payload, credentials, timeout=30, opener=urllib.request.urlopen):
+    """Open the Vertex SSE stream, invalidating the cached token and retrying once on HTTP 401."""
+    data = json.dumps(payload).encode()
+    for attempt in range(2):
+        token = credentials.get()
+        request = urllib.request.Request(url, data, {
+            'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json',
+        })
+        try:
+            return opener(request, timeout=timeout)
+        except urllib.error.HTTPError as error:
+            if error.code == 401 and attempt == 0:
+                error.close()
+                credentials.invalidate(token)
+                continue
+            raise
 
 
 def vertex_schema(schema):
@@ -226,12 +256,8 @@ class Handler(BaseHTTPRequestHandler):
             if body.get('stream') is not True:
                 raise ValueError('This bridge requires stream:true.')
             model, payload = build_request(body)
-            token = self.server.credentials.get()
             url = f'https://aiplatform.googleapis.com/v1/projects/{self.server.project}/locations/{self.server.location}/publishers/google/models/{model}:streamGenerateContent?alt=sse'
-            request = urllib.request.Request(url, json.dumps(payload).encode(), {
-                'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json',
-            })
-            with urllib.request.urlopen(request, timeout=30) as upstream:
+            with open_vertex(url, payload, self.server.credentials) as upstream:
                 self.headers_for(200, 'text/event-stream')
                 self.end_headers()
                 started = True

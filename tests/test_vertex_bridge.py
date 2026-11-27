@@ -1,6 +1,8 @@
 import importlib.util
+import io
 import pathlib
 import unittest
+import urllib.error
 import sys
 
 sys.dont_write_bytecode = True
@@ -82,6 +84,48 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(bridge.incomplete_message('PROHIBITED_CONTENT', None), 'Blocked by Google content policy (PROHIBITED_CONTENT).')
         self.assertEqual(bridge.incomplete_message(None, 'SAFETY'), 'Blocked by Google content policy (SAFETY).')
         self.assertEqual(bridge.incomplete_message(None, None), 'Vertex returned no complete answer (None).')
+
+    def test_credentials_ttl_and_invalidate(self):
+        creds = bridge.Credentials('gcloud-user')
+        self.assertLessEqual(creds.TTL, 300)
+        creds.token, creds.expires = 'tok-1', float('inf')
+        creds.invalidate('tok-other')
+        self.assertEqual(creds.token, 'tok-1')
+        creds.invalidate('tok-1')
+        self.assertIsNone(creds.token)
+        self.assertEqual(creds.expires, 0)
+
+    def test_open_vertex_retries_once_on_401(self):
+        class FakeCreds:
+            def __init__(self):
+                self.tokens = ['stale', 'fresh']
+                self.invalidated = []
+            def get(self):
+                return self.tokens[0]
+            def invalidate(self, bad_token=None):
+                self.invalidated.append(bad_token)
+                if len(self.tokens) > 1:
+                    self.tokens.pop(0)
+
+        seen = []
+        def fake_opener(req, timeout=None):
+            seen.append((req.get_header('Authorization'), timeout))
+            if len(seen) == 1:
+                raise urllib.error.HTTPError(req.full_url, 401, 'Unauthorized', {}, io.BytesIO(b'expired'))
+            return 'ok-stream'
+
+        creds = FakeCreds()
+        result = bridge.open_vertex('https://example.invalid/v1', {'a': 1}, creds, timeout=30, opener=fake_opener)
+        self.assertEqual(result, 'ok-stream')
+        self.assertEqual(creds.invalidated, ['stale'])
+        self.assertEqual(seen, [('Bearer stale', 30), ('Bearer fresh', 30)])
+
+        def always_401(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 401, 'Unauthorized', {}, io.BytesIO(b'still bad'))
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            bridge.open_vertex('https://example.invalid/v1', {'a': 1}, FakeCreds(), timeout=30, opener=always_401)
+        self.assertEqual(ctx.exception.code, 401)
+        ctx.exception.close()
 
 
 if __name__ == '__main__':
