@@ -17,6 +17,8 @@ Right-click anywhere to get:
 | **Translate selection**             | Sends selected text to the LM, shows result in a corner overlay.                                   |
 | **Translate image**                 | Sends the image to a vision model, dumps all extracted + translated text into the corner overlay.  |
 | **Translate image (hover boxes)**   | Two-pass: detects text regions with bounding boxes, then translates each. Draws boxes on the image — hover a box to see original + translation. |
+| **Translate canvas with local LM**  | Rasterizes the `<canvas>` under your cursor (even behind a click-catcher overlay, with visible-tab crop fallback for tainted/WebGL canvases) and translates it into the corner overlay. |
+| **Translate canvas (hover boxes)**  | Rasterizes the `<canvas>`, runs two-pass detection + translation, and anchors interactive hover boxes directly over the `<canvas>`. |
 
 The hover-box mode expects a model that returns Gemma-style grounding output:
 

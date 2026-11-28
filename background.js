@@ -54,7 +54,9 @@ const STAGES = {
   "lm-translate-text": ["Translate"],
   "lm-translate-element": ["Extract element", "Translate"],
   "lm-translate-image": ["Grab image", "Detect regions", "Verify and translate"],
-  "lm-translate-image-overlay": ["Grab image", "Detect regions", "Verify and translate"]
+  "lm-translate-image-overlay": ["Grab image", "Detect regions", "Verify and translate"],
+  "lm-translate-canvas": ["Grab canvas", "Detect regions", "Verify and translate"],
+  "lm-translate-canvas-overlay": ["Grab canvas", "Detect regions", "Verify and translate"]
 };
 
 function makePipeline(tabId, labels) {
@@ -152,6 +154,8 @@ chrome.runtime.onInstalled.addListener(async () => {
       });
   }
 
+  await new Promise((resolve) => chrome.contextMenus.removeAll(resolve));
+
   chrome.contextMenus.create({
     id: "lm-translate-text",
     title: "Translate selection with local LM",
@@ -171,6 +175,18 @@ chrome.runtime.onInstalled.addListener(async () => {
     id: "lm-translate-image-overlay",
     title: "Translate image (hover boxes)",
     contexts: ["image"]
+  });
+  // Chromium sets media_type=kCanvas on <canvas>, which does not match "image" or "page" — only "all".
+  // content.js dynamically toggles visibility on pointerover / right-mousedown so these stay scoped to canvases.
+  chrome.contextMenus.create({
+    id: "lm-translate-canvas",
+    title: "Translate canvas with local LM",
+    contexts: ["all"]
+  });
+  chrome.contextMenus.create({
+    id: "lm-translate-canvas-overlay",
+    title: "Translate canvas (hover boxes)",
+    contexts: ["all"]
   });
   chrome.contextMenus.create({
     id: "lm-reader-page",
@@ -192,11 +208,13 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId === "lm-reader-page") return openReader(info.pageUrl, tab);
   if (info.menuItemId === "lm-reader-link") return openReader(info.linkUrl, tab);
 
-  const ctx = { tabId: tab.id, frameId: info.frameId ?? 0 };
+  const ctx = { tabId: tab.id, frameId: info.frameId ?? 0, windowId: tab.windowId };
   let stages = STAGES[info.menuItemId] ?? ["Process"];
-  if (info.menuItemId === "lm-translate-image") {
+  if (info.menuItemId === "lm-translate-image" || info.menuItemId === "lm-translate-canvas") {
     const cfg = await getSettings();
-    if (!usesImageVerification(cfg)) stages = ["Grab image", "Translate"];
+    if (!usesImageVerification(cfg)) {
+      stages = [info.menuItemId === "lm-translate-canvas" ? "Grab canvas" : "Grab image", "Translate"];
+    }
   }
   const pipe = makePipeline(tab.id, stages);
 
@@ -243,7 +261,16 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     } else if (info.menuItemId === "lm-translate-image-overlay" && info.srcUrl) {
       // detectAndTranslate drives its own stages via onStage.
       const regions = await detectAndTranslate(info.srcUrl, opts);
-      await injectBoxOverlay(tab.id, info.srcUrl, regions, ctx.frameId, pipe.identity);
+      await injectBoxOverlay(tab.id, { srcUrl: info.srcUrl }, regions, ctx.frameId, pipe.identity);
+      await pipe.finish({ text: `${regions.length} region(s) — hover to read.` });
+      return;
+
+    } else if (info.menuItemId === "lm-translate-canvas") {
+      result = await translateCanvas(opts);
+
+    } else if (info.menuItemId === "lm-translate-canvas-overlay") {
+      const { regions, targetId } = await detectAndTranslateCanvas(opts);
+      await injectBoxOverlay(tab.id, { targetId }, regions, ctx.frameId, pipe.identity);
       await pipe.finish({ text: `${regions.length} region(s) — hover to read.` });
       return;
 
@@ -582,6 +609,156 @@ async function detectAndTranslate(srcUrl, opts = {}) {
   return detectAndTranslateImage(dataUrl, opts);
 }
 
+// Clamp a <canvas>'s CSS rect to the visible viewport and record how it maps
+// back into full-canvas 0..1000 coordinates (used when tab-capture crops a
+// partially scrolled tainted/WebGL canvas).
+function visibleCropRect(rect, viewport) {
+  if (!rect || !viewport || rect.width <= 0 || rect.height <= 0 || viewport.width <= 0 || viewport.height <= 0) {
+    return null;
+  }
+  const left = Math.max(0, rect.left);
+  const top = Math.max(0, rect.top);
+  const right = Math.min(viewport.width, rect.left + rect.width);
+  const bottom = Math.min(viewport.height, rect.top + rect.height);
+  const width = right - left;
+  const height = bottom - top;
+  if (width < 4 || height < 4) return null;
+  return {
+    left, top, width, height,
+    ox: (left - rect.left) / rect.width,
+    oy: (top - rect.top) / rect.height,
+    sx: width / rect.width,
+    sy: height / rect.height
+  };
+}
+
+function remapRegions(regions, crop) {
+  if (!crop || (crop.ox === 0 && crop.oy === 0 && crop.sx === 1 && crop.sy === 1)) return regions;
+  const clamp = (v) => Math.max(0, Math.min(1000, Math.round(v)));
+  return regions.map((r) => {
+    if (!Array.isArray(r.box) || r.box.length !== 4) return r;
+    const [y0, x0, y1, x1] = r.box;
+    return {
+      ...r,
+      box: [
+        clamp(crop.oy * 1000 + y0 * crop.sy),
+        clamp(crop.ox * 1000 + x0 * crop.sx),
+        clamp(crop.oy * 1000 + y1 * crop.sy),
+        clamp(crop.ox * 1000 + x1 * crop.sx)
+      ]
+    };
+  });
+}
+
+async function blobToDataUrl(blob, fallbackMime = "image/png") {
+  // FileReader isn't available in MV3 service workers — encode manually.
+  const buf = await blob.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let binary = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return `data:${blob.type || fallbackMime};base64,${btoa(binary)}`;
+}
+
+async function cropCapturedTab(captureDataUrl, crop, viewport) {
+  const res = await fetch(captureDataUrl);
+  const bmp = await createImageBitmap(await res.blob());
+  try {
+    const scaleX = bmp.width / viewport.width;
+    const scaleY = bmp.height / viewport.height;
+    const sx = Math.max(0, Math.round(crop.left * scaleX));
+    const sy = Math.max(0, Math.round(crop.top * scaleY));
+    const sw = Math.max(1, Math.min(bmp.width - sx, Math.round(crop.width * scaleX)));
+    const sh = Math.max(1, Math.min(bmp.height - sy, Math.round(crop.height * scaleY)));
+    const canvas = new OffscreenCanvas(sw, sh);
+    const g = canvas.getContext("2d");
+    g.fillStyle = "#fff";
+    g.fillRect(0, 0, sw, sh);
+    g.drawImage(bmp, sx, sy, sw, sh, 0, 0, sw, sh);
+    const blob = await canvas.convertToBlob({ type: "image/jpeg", quality: 0.92 });
+    return await blobToDataUrl(blob, "image/jpeg");
+  } finally {
+    bmp.close();
+  }
+}
+
+async function grabCanvas(ctx) {
+  let resp;
+  try {
+    resp = await chrome.tabs.sendMessage(
+      ctx.tabId,
+      { cmd: "lmt:grabCanvas" },
+      { frameId: ctx.frameId ?? 0 }
+    );
+  } catch {
+    throw new Error(
+      "Content script not loaded here. Try refreshing the page, " +
+        "or this may be a restricted page (chrome://, PDF viewer, etc.)."
+    );
+  }
+  if (resp?.ok && resp.dataUrl) {
+    return {
+      dataUrl: resp.dataUrl,
+      method: `${resp.method} (${resp.width}×${resp.height})`,
+      targetId: resp.targetId,
+      crop: null
+    };
+  }
+  if (resp?.fallbackCapture) {
+    if ((ctx.frameId ?? 0) !== 0) {
+      throw new Error(
+        "This <canvas> is inside an iframe and cannot be read directly " +
+          `(${resp.reason}). Open the frame directly or allow CORS.`
+      );
+    }
+    const crop = visibleCropRect(resp.rect, resp.viewport);
+    if (!crop) throw new Error("The <canvas> is outside the visible viewport.");
+    const shot = await chrome.tabs.captureVisibleTab(ctx.windowId, { format: "png" });
+    const dataUrl = await cropCapturedTab(shot, crop, resp.viewport);
+    return {
+      dataUrl,
+      method: `tab-capture (${resp.reason})`,
+      targetId: resp.targetId,
+      crop
+    };
+  }
+  throw new Error(resp?.error || "Could not capture <canvas>.");
+}
+
+async function detectAndTranslateCanvas(opts = {}) {
+  opts.onStage?.(); // → Grab canvas
+  const { dataUrl, method, targetId, crop } = await grabCanvas(opts.ctx);
+  opts.onNote?.(method);
+  const regions = await detectAndTranslateImage(dataUrl, opts);
+  return { regions: remapRegions(regions, crop), targetId };
+}
+
+async function translateCanvas(opts = {}) {
+  const cfg = await getSettings();
+  if (usesImageVerification(cfg)) {
+    const { regions } = await detectAndTranslateCanvas(opts);
+    return regions.map((r) => r.translated).join("\n\n");
+  }
+  const sys = cfg.systemPrompt.replace("{LANG}", cfg.targetLang);
+  opts.onStage?.(); // → Grab canvas
+  const { dataUrl, method } = await grabCanvas(opts.ctx);
+  opts.onNote?.(method);
+
+  opts.onStage?.(); // → Translate
+  return callLM([
+    { role: "system", content: sys },
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "Extract all text from this image and translate it." },
+        { type: "image_url", image_url: { url: dataUrl } }
+      ]
+    }
+  ], { kind: "image", onProgress: opts.onProgress, onNote: opts.onNote });
+}
+
 // Errors worth retrying: provider capacity (429 / Resource exhausted / 503) and the bridge's upstream timeout.
 // An unreachable server ("Failed to fetch") is not retried: the user has to start it.
 const TRANSIENT_LM_ERROR = /HTTP 429|HTTP 50[234]|Resource exhausted|UNAVAILABLE|timed out/i;
@@ -866,11 +1043,12 @@ async function translateBatch(labels, cfg, dataUrl, opts = {}) {
   return parts;
 }
 
-async function injectBoxOverlay(tabId, srcUrl, regions, frameId = 0, job = {}) {
+async function injectBoxOverlay(tabId, target, regions, frameId = 0, job = {}) {
+  const image = typeof target === "string" ? { srcUrl: target, regions, job } : { ...target, regions, job };
   await chrome.scripting.executeScript({
     target: { tabId, frameIds: [frameId] },
     func: showOverlay,
-    args: [{ image: { srcUrl, regions, job } }]
+    args: [{ image }]
   });
 }
 
@@ -979,21 +1157,7 @@ async function swFetchImage(url, opts = {}) {
   return withSpoofedReferer(url, opts.pageOrigin, async () => {
     const res = await fetch(url, { credentials: "include" });
     if (!res.ok) throw new Error(`Failed to fetch image (${res.status})`);
-    const blob = await res.blob();
-
-    // FileReader isn't available in MV3 service workers — encode manually.
-    const buf = await blob.arrayBuffer();
-    const bytes = new Uint8Array(buf);
-
-    // Chunked btoa to avoid call-stack limits on large images.
-    let binary = "";
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-    }
-    const b64 = btoa(binary);
-    const mime = blob.type || "image/png";
-    return `data:${mime};base64,${b64}`;
+    return blobToDataUrl(await res.blob(), "image/png");
   });
 }
 
@@ -1032,8 +1196,14 @@ function openReader(url, tab) {
   });
 }
 
+let canvasMenuVisible = true;
 chrome.runtime.onMessage?.addListener((msg, sender) => {
   if (msg?.cmd === 'lmt:openReader' && sender.tab) openReader(msg.url, sender.tab);
+  if (msg?.cmd === 'lmt:canvasContext' && typeof msg.visible === 'boolean' && msg.visible !== canvasMenuVisible) {
+    canvasMenuVisible = msg.visible;
+    chrome.contextMenus.update('lm-translate-canvas', { visible: canvasMenuVisible }, () => void chrome.runtime.lastError);
+    chrome.contextMenus.update('lm-translate-canvas-overlay', { visible: canvasMenuVisible }, () => void chrome.runtime.lastError);
+  }
 });
 
 // Regions the reader sends back for verify: what detectRegions returned for that page.
@@ -1192,20 +1362,21 @@ function showOverlay(payload) {
     document.addEventListener('keydown',e=>{if(e.key==='Escape'){if(!panel.hidden)ui.dismiss();else ui.clearBoxes();}}, {signal:abort.signal});
     document.addEventListener('lmt-dismiss',e=>{if(e.detail==='boxes')ui.clearBoxes();else ui.dismiss();},{signal:abort.signal});
     let timer;
-    const anchor=()=>{for(const [src,g] of ui.groups){if(!g.img.isConnected){g.layer.remove();ui.groups.delete(src);continue;}const r=g.img.getBoundingClientRect();Object.assign(g.layer.style,{left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'});}toolbar.hidden=!ui.groups.size;count.textContent=`${entries().length} regions`;};
+    const anchor=()=>{for(const [key,g] of ui.groups){if(!g.el.isConnected){g.layer.remove();ui.groups.delete(key);continue;}const r=g.el.getBoundingClientRect();Object.assign(g.layer.style,{left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'});}toolbar.hidden=!ui.groups.size;count.textContent=`${entries().length} regions`;};
     document.addEventListener('scroll',()=>{anchor();tip.hidden=true;},{capture:true,passive:true,signal:abort.signal});
     window.addEventListener('resize',anchor,{passive:true,signal:abort.signal});
     // Catch layout shifts and animated reader resizing, without a permanent frame loop.
     timer=setInterval(()=>{if(ui.groups.size)anchor();},250);
     ui.destroy=()=>{clearInterval(timer);abort.abort();host.remove();};
-    ui.showImage=({srcUrl,regions,job={}})=>{
+    ui.showImage=({srcUrl,targetId,regions,job={}})=>{
       if(ui.dismissed.has(job.id)||(job.startedAt!=null&&job.startedAt<(ui.latestStarted??0)))return;
-      const img=[...document.images].find(i=>i.src===srcUrl||i.currentSrc===srcUrl);
-      if(!img)throw new Error('The translated image is no longer on this page. Try again on the visible image.');
-      ui.groups.get(srcUrl)?.layer.remove();
+      const key=targetId?'target:'+targetId:srcUrl;
+      const el=targetId?document.querySelector(`[data-lmt-target="${CSS.escape(targetId)}"]`):[...document.images].find(i=>i.src===srcUrl||i.currentSrc===srcUrl);
+      if(!el)throw new Error('The translated image or canvas is no longer on this page. Try again on the visible element.');
+      ui.groups.get(key)?.layer.remove();
       const layer=make('div','layer',null,layers);
       const valid=regions.filter(r=>Array.isArray(r.box)&&r.box.length===4&&r.box.every(Number.isFinite)&&r.box[2]>r.box[0]&&r.box[3]>r.box[1]);
-      ui.groups.set(srcUrl,{img,layer,regions:valid});
+      ui.groups.set(key,{el,layer,regions:valid});
       if(ui.groups.size>8){const [key,g]=ui.groups.entries().next().value;g.layer.remove();ui.groups.delete(key);}
       const positionTip=(x,y)=>{const b=tip.getBoundingClientRect();tip.style.left=Math.max(8,Math.min(x+14,innerWidth-b.width-8))+'px';tip.style.top=Math.max(8,Math.min(y+14,innerHeight-b.height-8))+'px';};
       valid.forEach((r,i)=>{const b=r.box.map(v=>Math.max(0,Math.min(1000,v)));const button=make('button','region',null,layer);button.type='button';button.setAttribute('aria-label',`Region ${i+1}: ${r.translated}`);Object.assign(button.style,{top:b[0]/10+'%',left:b[1]/10+'%',height:(b[2]-b[0])/10+'%',width:(b[3]-b[1])/10+'%'});make('span','number',String(i+1),button);

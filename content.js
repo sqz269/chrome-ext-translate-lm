@@ -11,12 +11,42 @@ globalThis.__lmtTeardown?.();
 {
 
 let lastTarget = null;
+let lastPoint = null;
+let lastCanvasHint = null;
+
+function syncCanvasMenu(target, point) {
+  let visible = false;
+  if (target?.tagName === "CANVAS" || document.querySelector("canvas")) {
+    const els = point ? document.elementsFromPoint(point.x, point.y) : [];
+    visible = !!pickCanvasAtPoint(target, point, els, document.querySelectorAll("canvas"));
+  }
+  if (visible === lastCanvasHint) return;
+  lastCanvasHint = visible;
+  chrome.runtime.sendMessage({ cmd: "lmt:canvasContext", visible }).catch(() => {});
+}
 
 const onContextMenu = (e) => {
   lastTarget = e.target;
+  lastPoint = { x: e.clientX, y: e.clientY };
+  syncCanvasMenu(e.target, lastPoint);
+};
+const onMouseDown = (e) => {
+  if (e.button !== 2) return;
+  lastTarget = e.target;
+  lastPoint = { x: e.clientX, y: e.clientY };
+  syncCanvasMenu(e.target, lastPoint);
+};
+const onPointerOver = (e) => {
+  syncCanvasMenu(e.target, { x: e.clientX, y: e.clientY });
+};
+const onTabFocus = () => {
+  lastCanvasHint = null;
 };
 // Capture phase — runs before page handlers can stopPropagation.
 document.addEventListener("contextmenu", onContextMenu, true);
+document.addEventListener("mousedown", onMouseDown, true);
+document.addEventListener("pointerover", onPointerOver, true);
+window.addEventListener("focus", onTabFocus);
 
 // ─── Element resolution ──────────────────────────────────────────────────────
 // Common "post-like" containers across social sites. Editable via settings
@@ -185,6 +215,139 @@ async function grabImageFromPage(srcUrl) {
   };
 }
 
+// ─── Canvas grabbing & rasterization ─────────────────────────────────────────
+// Many comic/manga readers and PDF/WebGL viewers draw into <canvas> instead of
+// <img>, often behind an invisible click-catcher <div>. We check the clicked
+// target, elementsFromPoint at the click coordinates, and finally any visible
+// <canvas> whose bounding box covers the right-click point.
+
+function isUsableCanvas(el) {
+  if (!el || el.tagName !== "CANVAS") return false;
+  if (!el.width || !el.height) return false;
+  const r = el.getBoundingClientRect();
+  return r.width > 0 && r.height > 0;
+}
+
+function pickCanvasAtPoint(target, point, elementsAtPoint, allCanvases) {
+  if (isUsableCanvas(target)) return target;
+  const closest = target?.closest?.("canvas");
+  if (isUsableCanvas(closest)) return closest;
+  if (point) {
+    for (const el of elementsAtPoint || []) {
+      if (isUsableCanvas(el)) return el;
+    }
+    let best = null;
+    let bestArea = Infinity;
+    for (const el of allCanvases || []) {
+      if (!isUsableCanvas(el)) continue;
+      const r = el.getBoundingClientRect();
+      if (
+        point.x >= r.left &&
+        point.x <= r.right &&
+        point.y >= r.top &&
+        point.y <= r.bottom
+      ) {
+        const area = r.width * r.height;
+        // Prefer the tightest canvas covering the click; break ties in favor of later DOM/paint order.
+        if (area <= bestArea) {
+          best = el;
+          bestArea = area;
+        }
+      }
+    }
+    if (best) return best;
+  }
+  return null;
+}
+
+function grabCanvasFromPage() {
+  const els = lastPoint ? document.elementsFromPoint(lastPoint.x, lastPoint.y) : [];
+  const canvas = pickCanvasAtPoint(
+    lastTarget,
+    lastPoint,
+    els,
+    document.querySelectorAll("canvas")
+  );
+  if (!canvas) {
+    return {
+      ok: false,
+      error: "No <canvas> found under the right-click position."
+    };
+  }
+
+  flash(canvas);
+  if (!canvas.dataset.lmtTarget) {
+    canvas.dataset.lmtTarget = "c-" + Math.random().toString(36).slice(2, 10);
+  }
+  const targetId = canvas.dataset.lmtTarget;
+  const r = canvas.getBoundingClientRect();
+  const rect = { left: r.left, top: r.top, width: r.width, height: r.height };
+  const viewport = { width: window.innerWidth, height: window.innerHeight };
+
+  // Probe readability and detect cleared WebGL buffers (preserveDrawingBuffer: false)
+  // via a tiny 16x16 scratch copy before encoding full resolution.
+  let tainted = false;
+  let hasPixels = false;
+  try {
+    const probe = document.createElement("canvas");
+    probe.width = 16;
+    probe.height = 16;
+    const pctx = probe.getContext("2d", { willReadFrequently: true });
+    pctx.drawImage(canvas, 0, 0, 16, 16);
+    const px = pctx.getImageData(0, 0, 16, 16).data;
+    for (let i = 3; i < px.length; i += 4) {
+      if (px[i] > 0) {
+        hasPixels = true;
+        break;
+      }
+    }
+  } catch {
+    tainted = true;
+  }
+
+  if (tainted || !hasPixels) {
+    return {
+      ok: false,
+      fallbackCapture: true,
+      reason: tainted ? "tainted" : "blank-buffer",
+      targetId,
+      rect,
+      viewport,
+      dpr: window.devicePixelRatio || 1
+    };
+  }
+
+  // Rasterize onto a white-backed 2D canvas so transparent canvases don't turn black in JPEG.
+  const out = document.createElement("canvas");
+  out.width = canvas.width;
+  out.height = canvas.height;
+  const ctx = out.getContext("2d");
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, out.width, out.height);
+  ctx.drawImage(canvas, 0, 0);
+  try {
+    const dataUrl = out.toDataURL("image/jpeg", 0.92);
+    return {
+      ok: true,
+      dataUrl,
+      method: "canvas-el",
+      targetId,
+      width: canvas.width,
+      height: canvas.height
+    };
+  } catch {
+    return {
+      ok: false,
+      fallbackCapture: true,
+      reason: "tainted",
+      targetId,
+      rect,
+      viewport,
+      dpr: window.devicePixelRatio || 1
+    };
+  }
+}
+
 // ─── Preemptive CORS upgrade (opt-in) ────────────────────────────────────────
 // Tag cross-origin <img> elements with crossOrigin="anonymous" *before* the
 // browser sends the request, so the response carries Access-Control-Allow-*
@@ -301,6 +464,11 @@ const onMessage = (msg, _sender, sendResponse) => {
     return true; // keep the message channel open for the async response
   }
 
+  if (msg?.cmd === "lmt:grabCanvas") {
+    sendResponse(grabCanvasFromPage());
+    return;
+  }
+
   if (msg?.cmd !== "lmt:extractElement") return;
 
   const container = resolveContainer(lastTarget);
@@ -356,6 +524,9 @@ globalThis.__lmtTeardown = () => {
   readerLink = null;
   document.removeEventListener("DOMContentLoaded", addReaderLink);
   document.removeEventListener("contextmenu", onContextMenu, true);
+  document.removeEventListener("mousedown", onMouseDown, true);
+  document.removeEventListener("pointerover", onPointerOver, true);
+  window.removeEventListener("focus", onTabFocus);
   chrome.runtime.onMessage.removeListener(onMessage);
   chrome.storage.onChanged.removeListener(onStorageChange);
   preemptiveCorsObserver?.disconnect();
