@@ -1,5 +1,5 @@
 // LM Translate — background service worker (MV3)
-importScripts('fallback.js');
+importScripts('fallback.js', 'page_translate.js');
 
 const DEFAULTS = {
   provider: "custom",
@@ -147,7 +147,7 @@ chrome.runtime.onInstalled.addListener(async () => {
     chrome.scripting
       .executeScript({
         target: { tabId: tab.id, allFrames: true },
-        files: ["content.js"]
+        files: ["page_translate.js", "content.js"]
       })
       .catch(() => {
         /* chrome://, web store, file:// without perms, etc. — fine to skip */
@@ -165,6 +165,11 @@ chrome.runtime.onInstalled.addListener(async () => {
     id: "lm-translate-element",
     title: "Translate this element",
     contexts: ["page", "link", "editable", "frame"]
+  });
+  chrome.contextMenus.create({
+    id: "lm-translate-page",
+    title: "Translate full page",
+    contexts: ["page", "frame"]
   });
   chrome.contextMenus.create({
     id: "lm-translate-image",
@@ -207,6 +212,22 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (!tab?.id) return;
   if (info.menuItemId === "lm-reader-page") return openReader(info.pageUrl, tab);
   if (info.menuItemId === "lm-reader-link") return openReader(info.linkUrl, tab);
+  if (info.menuItemId === "lm-translate-page") {
+    try {
+      await chrome.tabs.sendMessage(
+        tab.id,
+        { cmd: "lmt:togglePageTranslate" },
+        { frameId: info.frameId ?? 0 }
+      );
+    } catch {
+      const pipe = makePipeline(tab.id, ["Translate full page"]);
+      pipe.next();
+      await pipe.fail(
+        "Content script not loaded here. Try refreshing the page, or this may be a restricted page (chrome://, PDF viewer, etc.)."
+      );
+    }
+    return;
+  }
 
   const ctx = { tabId: tab.id, frameId: info.frameId ?? 0, windowId: tab.windowId };
   let stages = STAGES[info.menuItemId] ?? ["Process"];
@@ -331,7 +352,7 @@ async function callLMOnce(cfg, model, messages, opts = {}) {
     const thinking = opts.kind === "detect" || opts.kind === "verify-image";
     body.chat_template_kwargs = { enable_thinking: thinking };
     body.thinking_token_budget = thinking ? 512 : 0;
-    body.max_tokens = thinking ? 4096 : 2048;
+    body.max_tokens = (thinking || opts.kind === "text-batch") ? 4096 : 2048;
     body.top_p = 1;
     body.top_k = -1;
     body.seed = 0;
@@ -539,6 +560,38 @@ async function translateText(text, opts = {}) {
     ],
     { kind: "text", onProgress: opts.onProgress, onNote: opts.onNote }
   );
+}
+
+// Structured batch translation for full-page web text translation (Track A).
+async function translatePageBatch(items, opts = {}) {
+  const cfg = await getSettings();
+  const clip = (s, n) => String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, n);
+  const titleLine = opts.title ? `\nPage title: ${clip(opts.title, 200)}` : '';
+  const system =
+    `You are a webpage translation engine. Translate each numbered text block into natural ${cfg.targetLang}. ` +
+    `Preserve meaning, tone, punctuation, numbers, and names accurately. Do not merge, split, or omit ids. ` +
+    `Return ONLY a JSON object matching the schema with one {id, text} entry for each input id.` +
+    titleLine;
+  const payload = JSON.stringify({ blocks: items.map((x) => ({ id: x.id, text: x.text })) });
+  const raw = await withTransientRetry(
+    () => callLM(
+      [
+        { role: "system", content: system },
+        { role: "user", content: payload }
+      ],
+      {
+        kind: "text-batch",
+        responseFormat: PageTranslate.PAGE_BATCH_SCHEMA,
+        signal: opts.signal,
+        onNote: opts.onNote,
+        onStat: opts.onStat
+      }
+    ),
+    opts
+  );
+  const expectedIds = items.map((x) => x.id);
+  const { map, missing } = PageTranslate.parseBatchTranslations(raw, expectedIds);
+  return { translations: [...map.entries()].map(([id, text]) => ({ id, text })), missing };
 }
 
 async function translateImage(srcUrl, opts = {}) {
@@ -1213,6 +1266,49 @@ function validDetected(d) {
 }
 
 chrome.runtime.onConnect?.addListener((port) => {
+  if (port.name === 'lmt-page') {
+    if (port.sender?.id !== chrome.runtime.id || !port.sender.tab) {
+      port.disconnect();
+      return;
+    }
+    const jobs = new Map();
+    const post = (msg) => { try { port.postMessage(msg); } catch { /* tab closed */ } };
+    port.onDisconnect.addListener(() => {
+      for (const ctl of jobs.values()) ctl.abort();
+      jobs.clear();
+    });
+    port.onMessage.addListener(async (msg) => {
+      if (msg?.type === 'ping') return;
+      if (msg?.type === 'cancelAll') {
+        for (const ctl of jobs.values()) ctl.abort();
+        jobs.clear();
+        return;
+      }
+      if (msg?.type === 'config') {
+        const cfg = await getSettings();
+        post({ id: msg.id, type: 'config', config: describeConfig(cfg) });
+        return;
+      }
+      if (msg?.type !== 'translateBatch' || !Array.isArray(msg.items) || !msg.items.length) return;
+      const ctl = new AbortController();
+      jobs.set(msg.id, ctl);
+      let lastModel = null;
+      try {
+        const res = await translatePageBatch(msg.items, {
+          title: msg.title,
+          signal: ctl.signal,
+          onNote: (note) => post({ id: msg.id, type: 'note', note }),
+          onStat: (s) => { if (s.ok && s.model) lastModel = s.model; }
+        });
+        post({ id: msg.id, type: 'result', translations: res.translations, missing: res.missing, model: lastModel });
+      } catch (err) {
+        post({ id: msg.id, type: 'error', error: ctl.signal.aborted ? 'Cancelled.' : (err.message || String(err)) });
+      } finally {
+        jobs.delete(msg.id);
+      }
+    });
+    return;
+  }
   if (port.name !== 'lmt-reader') return;
   if (port.sender?.id !== chrome.runtime.id || !port.sender.url?.startsWith(chrome.runtime.getURL('reader.html'))) {
     port.disconnect();

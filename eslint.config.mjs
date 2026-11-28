@@ -17,8 +17,10 @@ export default [
     },
     rules: { 'no-unused-vars': unused('local'), 'no-empty': ['error', { allowEmptyCatch: true }] },
   },
-  // background.js loads fallback.js via importScripts.
-  { files: ['background.js'], languageOptions: { globals: { Fallback: 'readonly' } } },
+  // background.js loads fallback.js and page_translate.js via importScripts.
+  { files: ['background.js'], languageOptions: { globals: { Fallback: 'readonly', PageTranslate: 'readonly' } } },
+  // content.js runs after page_translate.js in the same isolated world.
+  { files: ['content.js'], languageOptions: { globals: { PageTranslate: 'readonly' } } },
   // reader.html loads ehentai.js and balloon.js before reader.js.
   { files: ['reader.js'], languageOptions: { globals: { EH: 'readonly', Balloon: 'readonly' } } },
   {

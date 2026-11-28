@@ -469,6 +469,12 @@ const onMessage = (msg, _sender, sendResponse) => {
     return;
   }
 
+  if (msg?.cmd === "lmt:togglePageTranslate") {
+    togglePageTranslate();
+    sendResponse({ ok: true, active: !!pageSession });
+    return;
+  }
+
   if (msg?.cmd !== "lmt:extractElement") return;
 
   const container = resolveContainer(lastTarget);
@@ -492,6 +498,533 @@ const onMessage = (msg, _sender, sendResponse) => {
   });
 };
 chrome.runtime.onMessage.addListener(onMessage);
+
+// ─── Full-page web text translation (Track A) ────────────────────────────────
+// Viewport-first DOM text translator: walks visible leaf blocks, strips ruby
+// furigana, translates in JSON-schema batches over a long-lived port (lmt-page),
+// and renders in SPA-safe Bilingual mode by default (with instant Replace and
+// Original toggles plus clean restore on Close).
+const SKIP_TAGS = new Set([
+  "SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG", "MATH",
+  "CODE", "PRE", "KBD", "SAMP", "VAR",
+  "TEXTAREA", "INPUT", "SELECT", "OPTION",
+  "IFRAME", "CANVAS", "AUDIO", "VIDEO", "IMG", "PICTURE",
+  "HEAD", "META", "LINK", "HR", "BR"
+]);
+const BLOCK_TAGS = new Set([
+  "P", "H1", "H2", "H3", "H4", "H5", "H6",
+  "LI", "BLOCKQUOTE", "FIGCAPTION", "DT", "DD",
+  "TD", "TH", "SUMMARY", "CAPTION", "LEGEND"
+]);
+const CONTAINER_TAGS = new Set([
+  "DIV", "SECTION", "ARTICLE", "HEADER", "FOOTER", "MAIN", "ASIDE", "NAV", "SPAN", "A", "LABEL"
+]);
+
+function extractBlockText(el) {
+  const clone = el.cloneNode(true);
+  clone
+    .querySelectorAll("script, style, noscript, svg, rt, rp, .lmt-page-tl, [data-lmt-ignore]")
+    .forEach((n) => n.remove());
+  return PageTranslate.normalizeText(clone.innerText ?? clone.textContent ?? "");
+}
+
+function isHiddenEl(el) {
+  if (!el || !el.isConnected) return true;
+  if (el.closest('[translate="no"], .notranslate, [contenteditable="true"], [data-lmt-ignore], #__lm_translate_overlay__, #__lm_page_bar__')) {
+    return true;
+  }
+  const style = getComputedStyle(el);
+  if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return true;
+  const r = el.getBoundingClientRect();
+  return r.width === 0 && r.height === 0;
+}
+
+function hasDirectText(el) {
+  for (const n of el.childNodes) {
+    if (n.nodeType === 3 && /\S/.test(n.nodeValue || "")) return true;
+  }
+  return false;
+}
+
+function hasNestedBlockText(el) {
+  for (const child of el.querySelectorAll("p, h1, h2, h3, h4, h5, h6, li, blockquote, div, section, article, td, th, dt, dd, figcaption")) {
+    if (child === el) continue;
+    if (SKIP_TAGS.has(child.tagName)) continue;
+    if (child.classList.contains("lmt-page-tl") || child.hasAttribute("data-lmt-ignore")) continue;
+    if (/\S/.test(child.textContent || "")) {
+      const disp = getComputedStyle(child).display;
+      if (disp !== "inline" && disp !== "contents") return true;
+    }
+  }
+  return false;
+}
+
+function collectTranslatableElements(root) {
+  const found = [];
+  const chosen = new Set();
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
+    acceptNode(node) {
+      if (SKIP_TAGS.has(node.tagName)) return NodeFilter.FILTER_REJECT;
+      if (node.classList?.contains("lmt-page-tl") || node.hasAttribute?.("data-lmt-ignore")) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      if (node.id === "__lm_translate_overlay__" || node.id === "__lm_page_bar__") {
+        return NodeFilter.FILTER_REJECT;
+      }
+      if (node.dataset?.lmtBlock) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    }
+  });
+  for (let el = walker.nextNode(); el; el = walker.nextNode()) {
+    const tag = el.tagName;
+    if (!BLOCK_TAGS.has(tag) && !CONTAINER_TAGS.has(tag)) continue;
+    if (isHiddenEl(el)) continue;
+    const isSemantic = BLOCK_TAGS.has(tag);
+    if (!isSemantic && !hasDirectText(el)) continue;
+    if (hasNestedBlockText(el)) continue;
+    // Avoid selecting an element inside an already-selected block.
+    let p = el.parentElement;
+    let covered = false;
+    while (p && p !== root) {
+      if (chosen.has(p)) { covered = true; break; }
+      p = p.parentElement;
+    }
+    if (covered) continue;
+    chosen.add(el);
+    found.push(el);
+  }
+  return found;
+}
+
+function collectOriginalTextNodes(el) {
+  const out = [];
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const parent = node.parentElement;
+      if (!parent) return NodeFilter.FILTER_REJECT;
+      if (SKIP_TAGS.has(parent.tagName) || parent.closest(".lmt-page-tl, [data-lmt-ignore], rt, rp")) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      return NodeFilter.FILTER_ACCEPT;
+    }
+  });
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    out.push({ node: n, value: n.nodeValue });
+  }
+  return out;
+}
+
+function ensurePageStyle() {
+  if (document.getElementById("__lmt_page_style__")) return;
+  const style = document.createElement("style");
+  style.id = "__lmt_page_style__";
+  style.textContent = `
+    .lmt-page-tl {
+      display: block;
+      margin-top: 0.25em;
+      padding-left: 0.55em;
+      border-left: 2px solid rgba(105, 181, 255, 0.7);
+      opacity: 0.92;
+      font-weight: normal;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .lmt-page-tl.inline {
+      display: inline;
+      margin-top: 0;
+      margin-left: 0.4em;
+      padding-left: 0.35em;
+      border-left: 2px solid rgba(105, 181, 255, 0.7);
+    }
+    .lmt-page-tl[hidden] { display: none !important; }
+  `;
+  (document.head || document.documentElement).append(style);
+}
+
+let pageSession = null;
+
+function destroyPageSession() {
+  if (!pageSession) return;
+  const s = pageSession;
+  pageSession = null;
+  s.stopped = true;
+  clearInterval(s.pingTimer);
+  clearTimeout(s.mutTimer);
+  s.io?.disconnect();
+  s.mo?.disconnect();
+  try { s.port?.postMessage({ type: "cancelAll" }); } catch {}
+  try { s.port?.disconnect(); } catch {}
+  for (const b of s.blocks.values()) {
+    if (b.origNodes) {
+      for (const { node, value } of b.origNodes) {
+        if (node.isConnected) node.nodeValue = value;
+      }
+    }
+    b.tlEl?.remove();
+    delete b.el.dataset.lmtBlock;
+  }
+  s.barHost?.remove();
+  document.getElementById("__lmt_page_style__")?.remove();
+}
+
+function applyBlockMode(b, mode) {
+  if (!b.translation || !b.el.isConnected) return;
+  if (!b.origNodes) b.origNodes = collectOriginalTextNodes(b.el);
+  if (!b.tlEl) {
+    const disp = getComputedStyle(b.el).display;
+    const inline = disp === "inline" || disp === "inline-block" || disp === "inline-flex";
+    const span = document.createElement("span");
+    span.className = inline ? "lmt-page-tl inline" : "lmt-page-tl";
+    span.setAttribute("data-lmt-ignore", "1");
+    span.setAttribute("translate", "no");
+    span.textContent = b.translation;
+    b.el.append(span);
+    b.tlEl = span;
+  } else {
+    b.tlEl.textContent = b.translation;
+  }
+
+  if (mode === "original") {
+    b.tlEl.hidden = true;
+    for (const { node, value } of b.origNodes) node.nodeValue = value;
+  } else if (mode === "replace") {
+    b.tlEl.hidden = true;
+    const primary = b.origNodes.find((x) => /\S/.test(x.value)) || b.origNodes[0];
+    if (primary) {
+      for (const x of b.origNodes) x.node.nodeValue = x === primary ? b.translation : "";
+    } else {
+      b.tlEl.hidden = false;
+    }
+  } else {
+    // bilingual (default, SPA-safe)
+    for (const { node, value } of b.origNodes) node.nodeValue = value;
+    b.tlEl.hidden = false;
+  }
+}
+
+function makePageBar(session) {
+  const host = document.createElement("div");
+  host.id = "__lm_page_bar__";
+  host.setAttribute("data-lmt-ignore", "1");
+  const reset = {
+    all: "initial", position: "fixed", inset: "0", width: "auto", height: "100dvh",
+    margin: "0", padding: "0", border: "0", background: "transparent",
+    "pointer-events": "none", "z-index": "2147483646", "color-scheme": "dark"
+  };
+  for (const [k, v] of Object.entries(reset)) host.style.setProperty(k, v, "important");
+  const root = host.attachShadow({ mode: "open" });
+  const style = document.createElement("style");
+  style.textContent = `
+    :host{all:initial;color-scheme:dark}*{box-sizing:border-box}
+    .bar{position:fixed;right:12px;bottom:12px;display:flex;flex-wrap:wrap;gap:6px;align-items:center;
+      max-width:calc(100vw - 24px);padding:7px 10px;border-radius:10px;background:#172131;
+      border:1px solid #486079;color:#edf2fa;font:12px/1.3 system-ui,-apple-system,Segoe UI,sans-serif;
+      box-shadow:0 6px 24px #0008;pointer-events:auto}
+    .status{color:#b5c4d7;margin-right:4px;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .status.err{color:#ffb8b8}
+    .seg{display:inline-flex}
+    button{appearance:none;font:600 12px/1.2 system-ui;color:#edf2fa;background:#27364b;
+      border:1px solid #486079;border-radius:6px;padding:4px 8px;cursor:pointer;white-space:nowrap}
+    button:hover{background:#364b66}
+    .seg button{border-radius:0;margin-left:-1px}
+    .seg button:first-child{border-radius:6px 0 0 6px;margin-left:0}
+    .seg button:last-child{border-radius:0 6px 6px 0}
+    button[aria-pressed="true"]{background:#2f5d8a;border-color:#69b5ff}
+  `;
+  root.append(style);
+  const bar = document.createElement("div");
+  bar.className = "bar";
+  const status = document.createElement("span");
+  status.className = "status";
+  status.textContent = "Scanning page…";
+  const seg = document.createElement("div");
+  seg.className = "seg";
+  const modeBtns = {};
+  for (const [m, label] of [["bilingual", "Bilingual"], ["replace", "Replace"], ["original", "Original"]]) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.textContent = label;
+    b.setAttribute("aria-pressed", String(session.mode === m));
+    b.onclick = () => {
+      session.mode = m;
+      for (const [k, btn] of Object.entries(modeBtns)) btn.setAttribute("aria-pressed", String(k === m));
+      for (const blk of session.blocks.values()) applyBlockMode(blk, m);
+    };
+    modeBtns[m] = b;
+    seg.append(b);
+  }
+  const stopBtn = document.createElement("button");
+  stopBtn.type = "button";
+  stopBtn.textContent = "Stop";
+  stopBtn.onclick = () => {
+    if (session.stopped) {
+      session.stopped = false;
+      stopBtn.textContent = "Stop";
+      session.pump();
+    } else {
+      session.stopped = true;
+      try { session.port?.postMessage({ type: "cancelAll" }); } catch {}
+      stopBtn.textContent = "Resume";
+      session.updateBar();
+    }
+  };
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.textContent = "×";
+  closeBtn.title = "Close and restore original page";
+  closeBtn.onclick = destroyPageSession;
+  bar.append(status, seg, stopBtn, closeBtn);
+  root.append(bar);
+  document.documentElement.append(host);
+  try { host.popover = "manual"; host.showPopover(); } catch {}
+  session.barHost = host;
+  session.barStatus = status;
+  session.stopBtn = stopBtn;
+}
+
+function togglePageTranslate() {
+  if (pageSession) {
+    destroyPageSession();
+    return;
+  }
+  ensurePageStyle();
+  const session = {
+    mode: "bilingual",
+    stopped: false,
+    nextId: 1,
+    reqSeq: 0,
+    inFlight: 0,
+    maxConcurrent: 2,
+    doneCount: 0,
+    failedCount: 0,
+    lastModel: null,
+    lastError: null,
+    targetLang: "English",
+    nonLatinPage: false,
+    blocks: new Map(),       // id -> { id, el, source, translation, state, visible, tlEl, origNodes }
+    cache: new Map(),        // normalized source -> translation
+    pending: new Map(),      // reqId -> { resolve, reject }
+    port: null,
+    io: null,
+    mo: null,
+    pingTimer: null,
+    mutTimer: null,
+    updateBar() {
+      const total = session.blocks.size;
+      if (!session.barStatus) return;
+      if (session.lastError && !session.doneCount && !session.inFlight) {
+        session.barStatus.textContent = session.lastError;
+        session.barStatus.classList.add("err");
+        return;
+      }
+      session.barStatus.classList.remove("err");
+      if (!total) {
+        session.barStatus.textContent = "No translatable text found.";
+        return;
+      }
+      const parts = [];
+      if (session.stopped) parts.push(`Paused ${session.doneCount}/${total}`);
+      else if (session.doneCount + session.failedCount < total) parts.push(`Translating ${session.doneCount}/${total}…`);
+      else parts.push(`Translated ${session.doneCount}/${total}`);
+      if (session.failedCount) parts.push(`${session.failedCount} failed`);
+      if (session.lastModel) parts.push(session.lastModel.replace(/^gemini-/, ""));
+      session.barStatus.textContent = parts.join(" · ");
+      if (session.stopBtn) {
+        const unfinished = session.doneCount + session.failedCount < total;
+        session.stopBtn.hidden = !unfinished && !session.stopped;
+      }
+    },
+    pump() {
+      if (session.stopped || !session.port) return;
+      while (session.inFlight < session.maxConcurrent) {
+        const queued = [...session.blocks.values()].filter((b) => b.state === "queued" && b.el.isConnected);
+        if (!queued.length) break;
+        // Prioritize blocks currently near/in the viewport, ordered top-to-bottom.
+        queued.sort((a, b) => (b.visible ? 1 : 0) - (a.visible ? 1 : 0) || a.id - b.id);
+        const [batch] = PageTranslate.batchBlocks(queued.map((b) => ({ id: b.id, text: b.source })), { maxItems: 12, maxChars: 2200 });
+        if (!batch?.length) break;
+        for (const item of batch) {
+          const blk = session.blocks.get(item.id);
+          if (blk) blk.state = "running";
+        }
+        session.inFlight++;
+        session.updateBar();
+        const reqId = `p${++session.reqSeq}`;
+        session.pending.set(reqId, { batch });
+        try {
+          session.port.postMessage({ id: reqId, type: "translateBatch", items: batch, title: document.title });
+        } catch (err) {
+          session.inFlight--;
+          session.pending.delete(reqId);
+          for (const item of batch) {
+            const blk = session.blocks.get(item.id);
+            if (blk) { blk.state = "failed"; session.failedCount++; }
+          }
+          session.lastError = err.message || "Lost connection to extension.";
+          session.updateBar();
+          break;
+        }
+      }
+    }
+  };
+  pageSession = session;
+  makePageBar(session);
+
+  const port = chrome.runtime.connect({ name: "lmt-page" });
+  session.port = port;
+  session.pingTimer = setInterval(() => {
+    if (session.inFlight > 0) {
+      try { port.postMessage({ type: "ping" }); } catch {}
+    }
+  }, 10000);
+
+  port.onDisconnect.addListener(() => {
+    if (pageSession !== session) return;
+    session.port = null;
+    session.stopped = true;
+    session.lastError = "Disconnected from extension. Reload tab and try again.";
+    session.updateBar();
+  });
+
+  port.onMessage.addListener((msg) => {
+    if (pageSession !== session) return;
+    if (msg.type === "config" && msg.config) {
+      session.targetLang = msg.config.targetLang || "English";
+      registerElements(collectTranslatableElements(document.body || document.documentElement));
+      session.pump();
+      return;
+    }
+    const entry = session.pending.get(msg.id);
+    if (!entry) return;
+    if (msg.type === "note") {
+      if (session.barStatus) session.barStatus.textContent = msg.note;
+      return;
+    }
+    session.pending.delete(msg.id);
+    session.inFlight = Math.max(0, session.inFlight - 1);
+    if (msg.type === "result") {
+      if (msg.model) session.lastModel = msg.model;
+      const got = new Map((msg.translations || []).map((t) => [t.id, t.text]));
+      for (const item of entry.batch) {
+        const blk = session.blocks.get(item.id);
+        if (!blk) continue;
+        const text = got.get(item.id);
+        if (text) {
+          blk.translation = text;
+          blk.state = "done";
+          session.cache.set(blk.source, text);
+          session.doneCount++;
+          applyBlockMode(blk, session.mode);
+          // Also satisfy any queued duplicate blocks with identical text immediately.
+          for (const other of session.blocks.values()) {
+            if (other.state === "queued" && other.source === blk.source) {
+              other.translation = text;
+              other.state = "done";
+              session.doneCount++;
+              applyBlockMode(other, session.mode);
+            }
+          }
+        } else {
+          blk.state = "failed";
+          session.failedCount++;
+        }
+      }
+    } else if (msg.type === "error") {
+      const cancelled = /^Cancelled/i.test(msg.error || "");
+      for (const item of entry.batch) {
+        const blk = session.blocks.get(item.id);
+        if (!blk || blk.state !== "running") continue;
+        if (cancelled) {
+          blk.state = "queued";
+        } else {
+          blk.state = "failed";
+          session.failedCount++;
+        }
+      }
+      if (!cancelled) session.lastError = msg.error || "Translation failed.";
+    }
+    session.updateBar();
+    session.pump();
+  });
+
+  session.io = new IntersectionObserver(
+    (entries) => {
+      let changed = false;
+      for (const e of entries) {
+        const id = Number(e.target.dataset?.lmtBlock);
+        const blk = session.blocks.get(id);
+        if (blk) {
+          blk.visible = e.isIntersecting;
+          if (e.isIntersecting) changed = true;
+        }
+      }
+      if (changed) session.pump();
+    },
+    { rootMargin: "600px 0px 800px 0px" }
+  );
+
+  function registerElements(elements) {
+    const extracted = elements.map((el) => ({ el, source: extractBlockText(el) }));
+    if (!session.blocks.size) {
+      session.nonLatinPage = PageTranslate.isPredominantlyNonLatin(
+        extracted.map((x) => x.source),
+        document.documentElement?.lang || ""
+      );
+    }
+    for (const { el, source } of extracted) {
+      if (el.dataset.lmtBlock) continue;
+      if (!PageTranslate.needsTranslation(source, { targetLang: session.targetLang, nonLatinPage: session.nonLatinPage })) {
+        continue;
+      }
+      const id = session.nextId++;
+      el.dataset.lmtBlock = String(id);
+      const cached = session.cache.get(source);
+      const blk = {
+        id, el, source,
+        translation: cached || null,
+        state: cached ? "done" : "queued",
+        visible: false,
+        tlEl: null,
+        origNodes: null
+      };
+      session.blocks.set(id, blk);
+      if (cached) {
+        session.doneCount++;
+        applyBlockMode(blk, session.mode);
+      } else {
+        session.io.observe(el);
+      }
+    }
+    session.updateBar();
+  }
+
+  // Watch dynamically loaded content (infinite scroll, SPA navigation, expanded comments).
+  session.mo = new MutationObserver((mutations) => {
+    if (session.stopped) return;
+    let relevant = false;
+    for (const m of mutations) {
+      for (const n of m.addedNodes) {
+        if (n.nodeType !== 1) continue;
+        if (n.classList?.contains("lmt-page-tl") || n.hasAttribute?.("data-lmt-ignore")) continue;
+        if (n.id === "__lm_page_bar__" || n.id === "__lm_translate_overlay__" || n.id === "__lmt_page_style__") continue;
+        relevant = true;
+        break;
+      }
+      if (relevant) break;
+    }
+    if (!relevant) return;
+    clearTimeout(session.mutTimer);
+    session.mutTimer = setTimeout(() => {
+      if (pageSession !== session || session.stopped) return;
+      registerElements(collectTranslatableElements(document.body || document.documentElement));
+      session.pump();
+    }, 350);
+  });
+  session.mo.observe(document.body || document.documentElement, { childList: true, subtree: true });
+
+  // Fetch target language from background before scanning.
+  port.postMessage({ id: `cfg${++session.reqSeq}`, type: "config" });
+}
 
 // ─── e-hentai gallery pages: entry point for the translated reader ───────────
 // Adds one link to the gallery's action list (next to "Archive Download"). The reader runs in an extension
@@ -520,6 +1053,7 @@ if (window === window.top) {
 
 // Register teardown so the next injection can cleanly replace this one.
 globalThis.__lmtTeardown = () => {
+  destroyPageSession();
   readerLink?.remove();
   readerLink = null;
   document.removeEventListener("DOMContentLoaded", addReaderLink);

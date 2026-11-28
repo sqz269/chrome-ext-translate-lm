@@ -24,6 +24,7 @@
         "<all_urls>"
       ],
       "js": [
+        "page_translate.js",
         "content.js"
       ],
       "run_at": "document_start",

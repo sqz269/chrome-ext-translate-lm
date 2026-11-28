@@ -116,6 +116,18 @@ async function dismissInActiveTab(func) {
   catch { document.getElementById('status').textContent = 'Overlays cannot be accessed on this browser page.'; }
 }
 
+document.getElementById("translate-page").addEventListener("click", async () => {
+  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  const status = document.getElementById('status');
+  if (!tab?.id) return;
+  try {
+    const resp = await chrome.tabs.sendMessage(tab.id, { cmd: "lmt:togglePageTranslate" }, { frameId: 0 });
+    status.textContent = resp?.active ? "Translating full page…" : "Page translation closed.";
+  } catch {
+    status.textContent = "Cannot translate this page (try refreshing or open a regular web page).";
+  }
+});
+
 document.getElementById("dismiss-result").addEventListener("click", () => {
   dismissInActiveTab(() => {
     const el = document.getElementById("__lm_translate_overlay__");

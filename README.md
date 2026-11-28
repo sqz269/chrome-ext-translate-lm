@@ -15,6 +15,7 @@ Right-click anywhere to get:
 | Context menu                        | What it does                                                                                       |
 | ----------------------------------- | -------------------------------------------------------------------------------------------------- |
 | **Translate selection**             | Sends selected text to the LM, shows result in a corner overlay.                                   |
+| **Translate full page**             | Translates visible webpage text blocks viewport-first in JSON-schema batches, with a floating bar to switch between **Bilingual** (SPA-safe default), **Replace**, and **Original** modes, plus dynamic infinite-scroll support. Also available from the extension popup. |
 | **Translate image**                 | Sends the image to a vision model, dumps all extracted + translated text into the corner overlay.  |
 | **Translate image (hover boxes)**   | Two-pass: detects text regions with bounding boxes, then translates each. Draws boxes on the image — hover a box to see original + translation. |
 | **Translate canvas with local LM**  | Rasterizes the `<canvas>` under your cursor (even behind a click-catcher overlay, with visible-tab crop fallback for tainted/WebGL canvases) and translates it into the corner overlay. |
