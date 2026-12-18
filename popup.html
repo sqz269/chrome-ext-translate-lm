@@ -92,6 +92,9 @@
   <label for="targetLang">Target language</label>
   <input id="targetLang" type="text">
 
+  <label for="batchParallel">Batch parallelism (1–8 concurrent requests)</label>
+  <input id="batchParallel" type="number" min="1" max="8" step="1">
+
   <label for="systemPrompt">System prompt</label>
   <textarea id="systemPrompt"></textarea>
 
@@ -101,6 +104,7 @@
   <label class="check"><input type="checkbox" id="gemmaVllm"> Gemma vLLM: optimized detection (512 thinking tokens)</label>
   <label class="check"><input type="checkbox" id="gemmaImageVerification"> Verify OCR against image during translation (Gemma / Vertex)</label>
   <label class="check"><input type="checkbox" id="autoFallback"> Auto-fallback to weaker Vertex models on failure (hedges concurrently after repeated failures)</label>
+  <label class="check"><input type="checkbox" id="batchMemory"> Use previous images as context in batch translation (translates in order; uncheck for full parallel)</label>
 
   <label class="check">
     <input type="checkbox" id="imageInTranslatePass">

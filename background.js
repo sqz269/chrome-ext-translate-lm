@@ -29,7 +29,12 @@ const DEFAULTS = {
   // canvas extraction works without a fallback fetch. Doubles bandwidth on
   // sites whose image servers don't return CORS headers (the upgrade fails
   // and we have to reload without crossorigin). Off by default.
-  preemptiveCors: false
+  preemptiveCors: false,
+  // Max concurrent workers for batch image translation and full-page translation (1–8).
+  batchParallel: 2,
+  // When true, batch image translation passes earlier images' text as continuity context
+  // (detection runs in parallel, translation runs in page order). Uncheck for full parallel.
+  batchMemory: true
 };
 
 async function getSettings() {
@@ -208,6 +213,560 @@ chrome.runtime.onInstalled.addListener(async () => {
   });
 });
 
+function isAllowedImageUrl(url) {
+  if (typeof url !== "string" || !url) return false;
+  try {
+    const u = new URL(url);
+    return (
+      u.protocol === "https:" ||
+      u.protocol === "http:" ||
+      u.protocol === "blob:" ||
+      (u.protocol === "data:" && /^data:image\//i.test(url))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function clampBatchParallel(v) {
+  const n = Math.floor(Number(v));
+  return Number.isFinite(n) ? Math.max(1, Math.min(8, n)) : 2;
+}
+
+function formatBatchText(entries, overlay, cancelled = false) {
+  const total = entries.length;
+  const doneCount = entries.filter((e) => e.state === "done").length;
+  const errCount = entries.filter((e) => e.state === "error").length;
+
+  if (overlay) {
+    const regionCount = entries.reduce((n, e) => n + (e.regions?.length || 0), 0);
+    const parts = [
+      `${doneCount} of ${total} images translated`,
+      `${regionCount} region${regionCount === 1 ? "" : "s"}`
+    ];
+    if (errCount) parts.push(`${errCount} failed`);
+    if (cancelled) parts.push("cancelled");
+    const lines = [
+      parts.join(" · ") + " — hover boxes on each image or click “All translations”."
+    ];
+    for (const e of entries) {
+      if (e.state === "error" && e.error) lines.push(`Image ${e.num}: ${e.error}`);
+    }
+    return lines.join("\n");
+  }
+
+  const sections = [];
+  for (const e of entries) {
+    if (e.state === "done") {
+      sections.push(`── Image ${e.num} / ${total} ──\n${e.text || "(No text found)"}`);
+    } else if (e.state === "error") {
+      sections.push(`── Image ${e.num} / ${total} ──\n(Failed: ${e.error || "Unknown error"})`);
+    }
+  }
+  return sections.join("\n\n");
+}
+
+const activeBatches = new Map();
+chrome.tabs?.onRemoved?.addListener((tabId) => {
+  for (const [id, b] of activeBatches) {
+    if (b.tabId === tabId) {
+      b.ctl.abort();
+      activeBatches.delete(id);
+    }
+  }
+});
+
+async function runImageBatchTranslation({
+  tabId,
+  frameId = 0,
+  windowId,
+  items,
+  overlay = false
+}) {
+  const batchId = crypto.randomUUID();
+  const startedAt = Date.now();
+  const t0 = performance.now();
+  const ctl = new AbortController();
+  activeBatches.set(batchId, { ctl, tabId });
+
+  const entries = items.map((item, i) => ({
+    index: i,
+    num: i + 1,
+    srcUrl: item.srcUrl,
+    targetId: item.targetId || null,
+    state: "pending",
+    stage: "pending",
+    phase: "",
+    t0: null,
+    elapsed: null,
+    note: "",
+    dataUrl: null,
+    detected: null,
+    regions: null,
+    text: null,
+    error: null,
+    detectTokens: 0,
+    translateTokens: 0
+  }));
+
+  let revision = 0;
+  let unreachable = false;
+  const totalTokens = () =>
+    entries.reduce((n, e) => n + (e.detectTokens || 0) + (e.translateTokens || 0), 0);
+
+  const push = (done = false, error = null) => {
+    const now = performance.now();
+    const stages = entries.map((e) => ({
+      label: `Image ${e.num}`,
+      state: e.state,
+      phase: e.phase,
+      note: e.note,
+      elapsed: e.state === "active" && e.t0 != null ? now - e.t0 : e.elapsed
+    }));
+    const payload = {
+      id: batchId,
+      startedAt,
+      revision: ++revision,
+      done,
+      cancellable: !done,
+      stages,
+      elapsed: now - t0,
+      totalTokens: totalTokens(),
+      text: formatBatchText(entries, overlay, done && ctl.signal.aborted)
+    };
+    if (error) payload.error = error;
+    return injectOverlay(tabId, { pipeline: payload }).catch(() => {});
+  };
+
+  push(false);
+  const tick = setInterval(() => push(false), 250);
+
+  try {
+    const cfg = await getSettings();
+    const structured = overlay || usesImageVerification(cfg);
+    const parallel = clampBatchParallel(cfg.batchParallel);
+    const useMemory = cfg.batchMemory !== false;
+
+    if (structured && useMemory) {
+      const PARALLEL_DETECT = parallel;
+      const MAX_AHEAD = parallel + 1;
+      let nextDetect = 0;
+      let ahead = 0;
+      const waiters = [];
+      const wake = () => {
+        const w = waiters.splice(0);
+        w.forEach((f) => f());
+      };
+      const until = async (cond) => {
+        while (!cond()) {
+          if (ctl.signal.aborted) throw new Error("Cancelled.");
+          await new Promise((r) => waiters.push(r));
+        }
+      };
+      ctl.signal.addEventListener("abort", wake, { once: true });
+
+      const detectWorker = async () => {
+        while (true) {
+          try {
+            await until(() => nextDetect >= entries.length || ahead < MAX_AHEAD);
+          } catch {
+            return;
+          }
+          if (nextDetect >= entries.length) return;
+          const e = entries[nextDetect++];
+          ahead++;
+          e.state = "active";
+          e.stage = "detecting";
+          e.t0 = performance.now();
+          e.phase = "Grabbing image…";
+          push(false);
+          try {
+            const { dataUrl } = await grabImage(e.srcUrl, {
+              tabId,
+              frameId,
+              windowId,
+              targetId: e.targetId
+            });
+            if (ctl.signal.aborted) throw new Error("Cancelled.");
+            e.dataUrl = dataUrl;
+            e.phase = "Detecting regions…";
+            push(false);
+            const detected = await detectRegions(dataUrl, cfg, {
+              signal: ctl.signal,
+              retryTransient: true,
+              onProgress: (p) => {
+                e.phase = p.phase || "Detecting…";
+                if (p.tokens) e.detectTokens = p.tokens;
+              },
+              onNote: (n) => { e.note = n; },
+              onStat: (s) => { if (s.completionTokens) e.detectTokens = s.completionTokens; }
+            });
+            if (!detected.length) {
+              e.dataUrl = null;
+              e.regions = [];
+              e.text = "";
+              e.state = "done";
+              e.stage = "done";
+              e.note = "No text found";
+              e.elapsed = performance.now() - e.t0;
+              ahead--;
+              wake();
+              push(false);
+              continue;
+            }
+            e.detected = detected;
+            e.stage = "detected";
+            e.phase = "Waiting to translate…";
+            e.note = `${detected.length} region${detected.length === 1 ? "" : "s"}`;
+            wake();
+            push(false);
+          } catch (err) {
+            e.dataUrl = null;
+            ahead--;
+            if (ctl.signal.aborted) {
+              e.stage = "skipped";
+              e.state = "pending";
+              e.phase = "";
+              e.note = "Cancelled";
+            } else {
+              e.state = "error";
+              e.stage = "error";
+              e.error = err.message || String(err);
+              e.note = e.error.slice(0, 60);
+              e.elapsed = performance.now() - e.t0;
+              if (/Failed to fetch|NetworkError|ECONNREFUSED/i.test(e.error)) {
+                unreachable = true;
+                ctl.abort();
+              }
+            }
+            wake();
+            push(false);
+          }
+        }
+      };
+
+      const translateWorker = async () => {
+        for (const e of entries) {
+          try {
+            await until(() => ["detected", "done", "error", "skipped"].includes(e.stage));
+          } catch {
+            break;
+          }
+          if (e.stage !== "detected") continue;
+          const previous = [];
+          for (let j = e.index - 1; j >= 0 && previous.length < 2; j--) {
+            const q = entries[j];
+            if (q.regions?.length) {
+              previous.unshift({
+                page: q.num,
+                lines: q.regions.map((r) => ({
+                  source: r.verifiedSource || r.original,
+                  translation: r.translated
+                }))
+              });
+            }
+          }
+          e.stage = "translating";
+          e.phase = "Translating…";
+          push(false);
+          try {
+            const regions = await translateDetected(e.detected, cfg, e.dataUrl, {
+              signal: ctl.signal,
+              retryTransient: true,
+              context: previous.length ? { previous } : null,
+              onProgress: (p) => {
+                e.phase = p.phase || "Translating…";
+                if (p.tokens) e.translateTokens = p.tokens;
+              },
+              onNote: (n) => { e.note = n; },
+              onStat: (s) => { if (s.completionTokens) e.translateTokens = s.completionTokens; }
+            });
+            e.dataUrl = null;
+            e.detected = null;
+            e.regions = regions;
+            e.text = regions.map((r) => r.translated).join("\n\n");
+            e.state = "done";
+            e.stage = "done";
+            e.elapsed = performance.now() - e.t0;
+            e.note = `${regions.length} region${regions.length === 1 ? "" : "s"}`;
+            ahead--;
+            if (overlay && regions.length) {
+              await injectBoxOverlay(
+                tabId,
+                {
+                  srcUrl: e.srcUrl,
+                  targetId: e.targetId,
+                  label: `Image ${e.num}/${entries.length}`
+                },
+                regions,
+                frameId,
+                { id: batchId, startedAt }
+              ).catch(() => {});
+            }
+            wake();
+            push(false);
+          } catch (err) {
+            e.dataUrl = null;
+            e.detected = null;
+            ahead--;
+            if (ctl.signal.aborted) {
+              e.stage = "skipped";
+              e.state = "pending";
+              e.phase = "";
+              e.note = "Cancelled";
+              wake();
+              break;
+            }
+            e.state = "error";
+            e.stage = "error";
+            e.error = err.message || String(err);
+            e.note = e.error.slice(0, 60);
+            e.elapsed = performance.now() - e.t0;
+            if (/Failed to fetch|NetworkError|ECONNREFUSED/i.test(e.error)) {
+              unreachable = true;
+              ctl.abort();
+            }
+            wake();
+            push(false);
+          }
+        }
+      };
+
+      await Promise.all([
+        ...Array.from({ length: Math.min(PARALLEL_DETECT, entries.length) }, detectWorker),
+        translateWorker()
+      ]);
+    } else if (structured) {
+      // Full parallel mode (batchMemory disabled): each worker runs grab → detect → verify
+      // independently so all `parallel` images execute concurrently end-to-end.
+      let nextIdx = 0;
+      const fullWorker = async () => {
+        while (!ctl.signal.aborted && nextIdx < entries.length) {
+          const e = entries[nextIdx++];
+          e.state = "active";
+          e.stage = "detecting";
+          e.t0 = performance.now();
+          e.phase = "Grabbing image…";
+          push(false);
+          try {
+            const { dataUrl } = await grabImage(e.srcUrl, {
+              tabId,
+              frameId,
+              windowId,
+              targetId: e.targetId
+            });
+            if (ctl.signal.aborted) throw new Error("Cancelled.");
+            e.phase = "Detecting regions…";
+            push(false);
+            const detected = await detectRegions(dataUrl, cfg, {
+              signal: ctl.signal,
+              retryTransient: true,
+              onProgress: (p) => {
+                e.phase = p.phase || "Detecting…";
+                if (p.tokens) e.detectTokens = p.tokens;
+              },
+              onNote: (n) => { e.note = n; },
+              onStat: (s) => { if (s.completionTokens) e.detectTokens = s.completionTokens; }
+            });
+            if (!detected.length) {
+              e.regions = [];
+              e.text = "";
+              e.state = "done";
+              e.stage = "done";
+              e.note = "No text found";
+              e.elapsed = performance.now() - e.t0;
+              push(false);
+              continue;
+            }
+            e.stage = "translating";
+            e.phase = "Translating…";
+            e.note = `${detected.length} region${detected.length === 1 ? "" : "s"}`;
+            push(false);
+            const regions = await translateDetected(detected, cfg, dataUrl, {
+              signal: ctl.signal,
+              retryTransient: true,
+              onProgress: (p) => {
+                e.phase = p.phase || "Translating…";
+                if (p.tokens) e.translateTokens = p.tokens;
+              },
+              onNote: (n) => { e.note = n; },
+              onStat: (s) => { if (s.completionTokens) e.translateTokens = s.completionTokens; }
+            });
+            e.regions = regions;
+            e.text = regions.map((r) => r.translated).join("\n\n");
+            e.state = "done";
+            e.stage = "done";
+            e.elapsed = performance.now() - e.t0;
+            e.note = `${regions.length} region${regions.length === 1 ? "" : "s"}`;
+            if (overlay && regions.length) {
+              await injectBoxOverlay(
+                tabId,
+                {
+                  srcUrl: e.srcUrl,
+                  targetId: e.targetId,
+                  label: `Image ${e.num}/${entries.length}`
+                },
+                regions,
+                frameId,
+                { id: batchId, startedAt }
+              ).catch(() => {});
+            }
+            push(false);
+          } catch (err) {
+            if (ctl.signal.aborted) {
+              e.stage = "skipped";
+              e.state = "pending";
+              e.phase = "";
+              e.note = "Cancelled";
+            } else {
+              e.state = "error";
+              e.stage = "error";
+              e.error = err.message || String(err);
+              e.note = e.error.slice(0, 60);
+              e.elapsed = performance.now() - e.t0;
+              if (/Failed to fetch|NetworkError|ECONNREFUSED/i.test(e.error)) {
+                unreachable = true;
+                ctl.abort();
+              }
+            }
+            push(false);
+          }
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(parallel, entries.length) }, fullWorker)
+      );
+    } else {
+      const sys = cfg.systemPrompt.replace("{LANG}", cfg.targetLang);
+      let nextIdx = 0;
+      const plainWorker = async () => {
+        while (!ctl.signal.aborted && nextIdx < entries.length) {
+          const e = entries[nextIdx++];
+          e.state = "active";
+          e.t0 = performance.now();
+          e.phase = "Grabbing image…";
+          push(false);
+          try {
+            const { dataUrl } = await grabImage(e.srcUrl, {
+              tabId,
+              frameId,
+              windowId,
+              targetId: e.targetId
+            });
+            if (ctl.signal.aborted) throw new Error("Cancelled.");
+            e.phase = "Translating…";
+            push(false);
+            const result = await withTransientRetry(
+              () =>
+                callLM(
+                  [
+                    { role: "system", content: sys },
+                    {
+                      role: "user",
+                      content: [
+                        { type: "text", text: "Extract all text from this image and translate it." },
+                        { type: "image_url", image_url: { url: dataUrl } }
+                      ]
+                    }
+                  ],
+                  {
+                    kind: "image",
+                    signal: ctl.signal,
+                    onProgress: (p) => {
+                      e.phase = p.phase || "Translating…";
+                      if (p.tokens) e.translateTokens = p.tokens;
+                    },
+                    onNote: (n) => { e.note = n; },
+                    onStat: (s) => { if (s.completionTokens) e.translateTokens = s.completionTokens; }
+                  }
+                ),
+              { signal: ctl.signal, onNote: (n) => { e.note = n; } }
+            );
+            e.text = result;
+            e.state = "done";
+            e.elapsed = performance.now() - e.t0;
+            push(false);
+          } catch (err) {
+            if (ctl.signal.aborted) {
+              e.state = "pending";
+              e.phase = "";
+              e.note = "Cancelled";
+            } else {
+              e.state = "error";
+              e.error = err.message || String(err);
+              e.note = e.error.slice(0, 60);
+              e.elapsed = performance.now() - e.t0;
+              if (/Failed to fetch|NetworkError|ECONNREFUSED/i.test(e.error)) {
+                unreachable = true;
+                ctl.abort();
+              }
+            }
+            push(false);
+          }
+        }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(parallel, entries.length) }, plainWorker)
+      );
+    }
+  } finally {
+    clearInterval(tick);
+    activeBatches.delete(batchId);
+    for (const e of entries) {
+      e.dataUrl = null;
+      e.detected = null;
+    }
+    const allFailed = entries.length > 0 && entries.every((e) => e.state === "error");
+    const errBanner = unreachable
+      ? "Cannot reach the model server. Start it and try again."
+      : allFailed
+        ? entries[0].error || "All images failed to translate."
+        : null;
+    await push(true, errBanner);
+  }
+}
+
+async function runImageTranslation({
+  tabId,
+  frameId = 0,
+  windowId,
+  srcUrl,
+  overlay = false,
+  targetId = null
+}) {
+  const menuItemId = overlay ? "lm-translate-image-overlay" : "lm-translate-image";
+  const ctx = { tabId, frameId, windowId, targetId };
+  let stages = STAGES[menuItemId] ?? ["Process"];
+  if (!overlay) {
+    const cfg = await getSettings();
+    if (!usesImageVerification(cfg)) {
+      stages = ["Grab image", "Translate"];
+    }
+  }
+  const pipe = makePipeline(tabId, stages);
+  const opts = {
+    ctx,
+    onProgress: pipe.progress,
+    onStage: pipe.next,
+    onNote: pipe.note
+  };
+
+  try {
+    if (overlay) {
+      const regions = await detectAndTranslate(srcUrl, opts);
+      const target = targetId ? { srcUrl, targetId } : { srcUrl };
+      await injectBoxOverlay(tabId, target, regions, ctx.frameId, pipe.identity);
+      await pipe.finish({ text: `${regions.length} region(s) — hover to read.` });
+      return;
+    }
+    const result = await translateImage(srcUrl, opts);
+    await pipe.finish({ text: result });
+  } catch (err) {
+    console.error("[LM Translate]", err);
+    await pipe.fail(err.message || String(err));
+  }
+}
+
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (!tab?.id) return;
   if (info.menuItemId === "lm-reader-page") return openReader(info.pageUrl, tab);
@@ -228,13 +787,22 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     }
     return;
   }
+  if ((info.menuItemId === "lm-translate-image" || info.menuItemId === "lm-translate-image-overlay") && info.srcUrl) {
+    return runImageTranslation({
+      tabId: tab.id,
+      frameId: info.frameId ?? 0,
+      windowId: tab.windowId,
+      srcUrl: info.srcUrl,
+      overlay: info.menuItemId === "lm-translate-image-overlay"
+    });
+  }
 
   const ctx = { tabId: tab.id, frameId: info.frameId ?? 0, windowId: tab.windowId };
   let stages = STAGES[info.menuItemId] ?? ["Process"];
-  if (info.menuItemId === "lm-translate-image" || info.menuItemId === "lm-translate-canvas") {
+  if (info.menuItemId === "lm-translate-canvas") {
     const cfg = await getSettings();
     if (!usesImageVerification(cfg)) {
-      stages = [info.menuItemId === "lm-translate-canvas" ? "Grab canvas" : "Grab image", "Translate"];
+      stages = ["Grab canvas", "Translate"];
     }
   }
   const pipe = makePipeline(tab.id, stages);
@@ -274,17 +842,6 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
       pipe.next(); // → Translate
       result = await translateText(resp.text, opts);
-
-    } else if (info.menuItemId === "lm-translate-image" && info.srcUrl) {
-      // translateImage drives its own stages via onStage.
-      result = await translateImage(info.srcUrl, opts);
-
-    } else if (info.menuItemId === "lm-translate-image-overlay" && info.srcUrl) {
-      // detectAndTranslate drives its own stages via onStage.
-      const regions = await detectAndTranslate(info.srcUrl, opts);
-      await injectBoxOverlay(tab.id, { srcUrl: info.srcUrl }, regions, ctx.frameId, pipe.identity);
-      await pipe.finish({ text: `${regions.length} region(s) — hover to read.` });
-      return;
 
     } else if (info.menuItemId === "lm-translate-canvas") {
       result = await translateCanvas(opts);
@@ -332,6 +889,7 @@ function describeConfig(cfg) {
     provider: cfg.provider, endpoint: cfg.endpoint, detect, translate,
     cloud: !!cfg.provider?.startsWith('vertex'), verify: usesImageVerification(cfg),
     targetLang: cfg.targetLang,
+    batchParallel: clampBatchParallel(cfg.batchParallel),
     protocol: READER_PROTOCOL,
     label: detect === translate ? detect : `${detect} → ${translate}`
   };
@@ -1121,7 +1679,7 @@ async function grabImage(srcUrl, ctx) {
     try {
       const resp = await chrome.tabs.sendMessage(
         ctx.tabId,
-        { cmd: "lmt:grabImage", srcUrl },
+        { cmd: "lmt:grabImage", srcUrl, targetId: ctx.targetId ?? null },
         { frameId: ctx.frameId ?? 0 }
       );
       if (resp?.pageOrigin) pageOrigin = resp.pageOrigin;
@@ -1252,6 +1810,57 @@ function openReader(url, tab) {
 let canvasMenuVisible = true;
 chrome.runtime.onMessage?.addListener((msg, sender) => {
   if (msg?.cmd === 'lmt:openReader' && sender.tab) openReader(msg.url, sender.tab);
+  if (msg?.cmd === 'lmt:translateImage' && sender.id === chrome.runtime.id && sender.tab?.id != null) {
+    if (isAllowedImageUrl(msg.srcUrl)) {
+      runImageTranslation({
+        tabId: sender.tab.id,
+        frameId: sender.frameId ?? 0,
+        windowId: sender.tab.windowId,
+        srcUrl: msg.srcUrl,
+        overlay: !!msg.overlay,
+        targetId: typeof msg.targetId === 'string' && msg.targetId.length <= 64 ? msg.targetId : null
+      });
+    }
+  }
+  if (msg?.cmd === 'lmt:translateImageBatch' && sender.id === chrome.runtime.id && sender.tab?.id != null) {
+    if (Array.isArray(msg.items)) {
+      const seen = new Set();
+      const valid = [];
+      for (const it of msg.items) {
+        if (valid.length >= 30) break;
+        if (!it || !isAllowedImageUrl(it.srcUrl)) continue;
+        const targetId = typeof it.targetId === 'string' && it.targetId.length <= 64 ? it.targetId : null;
+        const dedupeKey = targetId ? `t:${targetId}` : `u:${it.srcUrl}`;
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        valid.push({ srcUrl: it.srcUrl, targetId });
+      }
+      if (valid.length === 1) {
+        runImageTranslation({
+          tabId: sender.tab.id,
+          frameId: sender.frameId ?? 0,
+          windowId: sender.tab.windowId,
+          srcUrl: valid[0].srcUrl,
+          overlay: !!msg.overlay,
+          targetId: valid[0].targetId
+        });
+      } else if (valid.length > 1) {
+        runImageBatchTranslation({
+          tabId: sender.tab.id,
+          frameId: sender.frameId ?? 0,
+          windowId: sender.tab.windowId,
+          items: valid,
+          overlay: !!msg.overlay
+        });
+      }
+    }
+  }
+  if (msg?.cmd === 'lmt:cancelBatch' && sender.id === chrome.runtime.id && typeof msg.batchId === 'string') {
+    const b = activeBatches.get(msg.batchId);
+    if (b && (sender.tab?.id == null || b.tabId === sender.tab.id)) {
+      b.ctl.abort();
+    }
+  }
   if (msg?.cmd === 'lmt:canvasContext' && typeof msg.visible === 'boolean' && msg.visible !== canvasMenuVisible) {
     canvasMenuVisible = msg.visible;
     chrome.contextMenus.update('lm-translate-canvas', { visible: canvasMenuVisible }, () => void chrome.runtime.lastError);
@@ -1398,9 +2007,11 @@ async function injectOverlay(tabId, payload) {
 
 // Self-contained because Chrome serializes this function into the page.
 function showOverlay(payload) {
-  const KEY = '__lmTranslateUI4';
+  const KEY = '__lmTranslateUI5';
   let ui = globalThis[KEY];
   if (!ui || !ui.host.isConnected) {
+    globalThis.__lmTranslateUI4?.destroy?.();
+    delete globalThis.__lmTranslateUI4;
     ui?.destroy();
     document.getElementById('__lm_translate_overlay__')?.remove();
     document.querySelectorAll('[data-lmt-overlay-for]').forEach(n => n.remove());
@@ -1417,7 +2028,8 @@ function showOverlay(payload) {
       button:hover{background:#364b66}button:focus-visible,summary:focus-visible{outline:3px solid #8bc8ff;outline-offset:2px}button:disabled{opacity:.5;cursor:default}
       .panel{position:fixed;right:12px;top:12px;width:min(440px,calc(100% - 24px));max-height:calc(100dvh - 84px);display:flex;flex-direction:column;pointer-events:auto;background:#172131;border:1px solid #486079;border-radius:12px;box-shadow:0 12px 48px #0008;overflow:hidden}
       header{display:flex;align-items:center;gap:8px;padding:10px 12px;background:#202e41;flex-shrink:0}strong{font-weight:650}header strong{flex:1;min-width:0}.body{padding:14px;overflow:auto;overscroll-behavior:contain;min-height:0}.panel.mini .body{display:none}
-      .muted{font-size:12px;color:#b5c4d7}.result{white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;margin:10px 0}.error{color:#ffb8b8}.steps{display:grid;gap:7px;margin-bottom:12px}.step{display:flex;gap:8px;justify-content:space-between;font-size:12px}.active{color:#87c8ff}.pending{color:#9aaac0}.done{color:#a4dfb2}
+      .muted{font-size:12px;color:#b5c4d7}.result{white-space:pre-wrap;overflow-wrap:anywhere;user-select:text;margin:10px 0}.error{color:#ffb8b8}.steps{display:grid;gap:6px;margin-bottom:12px;max-height:220px;overflow:auto}.step{display:flex;gap:8px;justify-content:space-between;font-size:12px}.active{color:#87c8ff}.pending{color:#9aaac0}.done{color:#a4dfb2}
+      .group-head{font-size:12px;font-weight:650;color:#87c8ff;margin:12px 0 4px}.group-head:first-of-type{margin-top:8px}
       .toolbar{position:fixed;bottom:12px;left:12px;display:flex;gap:8px;align-items:center;max-width:calc(100vw - 24px);padding:8px;background:#172131;border:1px solid #486079;border-radius:10px;pointer-events:auto;box-shadow:0 4px 20px #0006;flex-wrap:wrap}
       .layer{position:fixed;pointer-events:none;overflow:hidden}.region{position:absolute;min-height:0;padding:0;border:2px solid #69b5ff;background:#58aaff22;border-radius:3px;pointer-events:auto;cursor:pointer;overflow:hidden}.region:hover,.region:focus-visible{background:#58aaff55}.number{position:absolute;top:0;left:0;font:11px/15px system-ui;background:#173d65;color:white;padding:0 3px}
       .tip{position:fixed;max-width:min(340px,calc(100vw - 20px));max-height:45vh;overflow:hidden;pointer-events:none;background:#142136;color:white;border:1px solid #75b9f1;border-radius:8px;padding:10px;box-shadow:0 5px 25px #0007;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -1427,6 +2039,7 @@ function showOverlay(payload) {
     const make = (tag, cls, text, parent) => {const n=document.createElement(tag);n.className=cls||'';if(text!=null)n.textContent=text;parent?.append(n);return n;};
     const panel=make('section','ui panel',null,root);panel.setAttribute('role','region');panel.setAttribute('aria-label','LM Translate');panel.hidden=true;
     const header=make('header','',null,panel);make('strong','','LM Translate',header);
+    const cancelBtn=make('button','','Cancel',header);cancelBtn.type='button';cancelBtn.hidden=true;
     const copy=make('button','','Copy',header);copy.type='button';copy.disabled=true;
     const minimize=make('button','','−',header);minimize.type='button';minimize.setAttribute('aria-label','Minimize translation');
     const close=make('button','','×',header);close.type='button';close.setAttribute('aria-label','Close translation');close.title='Close translation (Esc). Inference continues in the background.';
@@ -1439,41 +2052,127 @@ function showOverlay(payload) {
     const hide=make('button','','Hide boxes',toolbar);hide.type='button';
     const clear=make('button','','Close boxes',toolbar);clear.type='button';
     const abort=new AbortController();
-    ui={host,root,panel,body,tip,toolbar,layers,groups:new Map(),dismissed:new Set(),revisions:new Map(),job:null,text:'',hiddenBoxes:false};
+    ui={host,root,panel,body,tip,toolbar,layers,groups:new Map(),dismissed:new Set(),revisions:new Map(),job:null,cancelBatchId:null,text:'',hiddenBoxes:false,pipeNodes:null};
     globalThis[KEY]=ui;
     const fmt=ms=>ms==null?'':(ms/1000).toFixed(1)+' s';
     const entries=()=>[...ui.groups.values()].flatMap(g=>g.regions);
     ui.dismiss=()=>{if(ui.job){ui.dismissed.add(ui.job);if(ui.dismissed.size>100)ui.dismissed.delete(ui.dismissed.values().next().value);}panel.hidden=true;tip.hidden=true;};
     close.onclick=ui.dismiss;
+    cancelBtn.onclick=()=>{if(!ui.cancelBatchId)return;cancelBtn.disabled=true;cancelBtn.textContent='Cancelling…';try{if(typeof chrome!=='undefined'&&chrome.runtime?.sendMessage)chrome.runtime.sendMessage({cmd:'lmt:cancelBatch',batchId:ui.cancelBatchId}).catch(()=>{});}catch{}};
     minimize.onclick=()=>{const mini=panel.classList.toggle('mini');minimize.textContent=mini?'+':'−';minimize.setAttribute('aria-label',mini?'Expand translation':'Minimize translation');};
     copy.onclick=async()=>{try{await navigator.clipboard.writeText(ui.text);copy.textContent='Copied';}catch{copy.textContent='Select text to copy';}setTimeout(()=>{if(copy.isConnected)copy.textContent='Copy';},1800);};
-    const openText=(regions)=>{panel.hidden=false;panel.classList.remove('mini');minimize.textContent='−';minimize.setAttribute('aria-label','Minimize translation');body.replaceChildren();ui.text=regions.map(r=>r.translated).join('\n\n');copy.disabled=!ui.text;
+    const openText=(regions,grouped)=>{
+      ui.pipeNodes=null;
+      panel.hidden=false;panel.classList.remove('mini');minimize.textContent='−';minimize.setAttribute('aria-label','Minimize translation');
+      cancelBtn.hidden=true;
+      body.replaceChildren();
+      if(grouped&&grouped.length>1){
+        const total=grouped.reduce((n,g)=>n+g.regions.length,0);
+        ui.text=grouped.filter(g=>g.regions.length).map(g=>`── ${g.label} ──\n${g.regions.map(r=>r.translated).join('\n\n')}`).join('\n\n');
+        copy.disabled=!ui.text;
+        make('div','muted',`${grouped.length} images · ${total} translation${total===1?'':'s'} · Select or copy the text below`,body);
+        grouped.forEach((g,gi)=>{
+          if(gi)make('hr','',null,body);
+          make('div','group-head',g.label,body);
+          g.regions.forEach((r,i)=>{if(i)make('hr','',null,body);make('div','result',r.translated,body);const d=make('details','',null,body);make('summary','','Original / checked reading',d);make('div','result',r.original,d);if(r.verifiedSource&&r.verifiedSource!==r.original){make('div','muted','Model-checked reading (may contain mistakes)',d);make('div','result',r.verifiedSource,d);}});
+        });
+        return;
+      }
+      ui.text=regions.map(r=>r.translated).join('\n\n');copy.disabled=!ui.text;
       make('div','muted',`${regions.length} translation${regions.length===1?'':'s'} · Select or copy the text below`,body);
       regions.forEach((r,i)=>{if(i)make('hr','',null,body);make('div','result',r.translated,body);const d=make('details','',null,body);make('summary','','Original / checked reading',d);make('div','result',r.original,d);if(r.verifiedSource&&r.verifiedSource!==r.original){make('div','muted','Model-checked reading (may contain mistakes)',d);make('div','result',r.verifiedSource,d);}});
     };
-    all.onclick=()=>openText(entries());
+    all.onclick=()=>{
+      const gs=[...ui.groups.values()];
+      const hasLabels=gs.length>1&&gs.some(g=>g.label);
+      if(hasLabels)openText(entries(),gs.map((g,i)=>({label:g.label||`Image ${i+1}`,regions:g.regions})));
+      else openText(entries());
+    };
     hide.onclick=()=>{ui.hiddenBoxes=!ui.hiddenBoxes;layers.hidden=ui.hiddenBoxes;hide.textContent=ui.hiddenBoxes?'Show boxes':'Hide boxes';tip.hidden=true;};
     ui.clearBoxes=()=>{ui.groups.clear();layers.replaceChildren();layers.hidden=false;ui.hiddenBoxes=false;hide.textContent='Hide boxes';toolbar.hidden=true;tip.hidden=true;};
     clear.onclick=ui.clearBoxes;
-    document.addEventListener('keydown',e=>{if(e.key==='Escape'){if(!panel.hidden)ui.dismiss();else ui.clearBoxes();}}, {signal:abort.signal});
+    document.addEventListener('keydown',e=>{if(e.key==='Escape'&&e.isTrusted){if(!panel.hidden)ui.dismiss();else ui.clearBoxes();}}, {signal:abort.signal});
     document.addEventListener('lmt-dismiss',e=>{if(e.detail==='boxes')ui.clearBoxes();else ui.dismiss();},{signal:abort.signal});
+    const parseObjPos=(str,boxSize,drawnSize)=>{const s=(str||'50%').trim();if(s.endsWith('%'))return (boxSize-drawnSize)*(parseFloat(s)/100);const px=parseFloat(s);return Number.isFinite(px)?px:(boxSize-drawnSize)/2;};
+    const computeLayerBox=(r,nw,nh,fit,objPos,clips)=>{
+      if(!r||r.width<=0||r.height<=0)return null;
+      let cl=r.left,ct=r.top,cr=r.right,cb=r.bottom;
+      for(const c of clips||[]){if(c.clipX){cl=Math.max(cl,c.left);cr=Math.min(cr,c.right);}if(c.clipY){ct=Math.max(ct,c.top);cb=Math.min(cb,c.bottom);}}
+      if(cr<=cl+1||cb<=ct+1)return null;
+      let left=r.left,top=r.top,width=r.width,height=r.height;
+      if(nw>0&&nh>0&&(fit==='cover'||fit==='contain'||fit==='scale-down'||fit==='none')){
+        let dw=r.width,dh=r.height;
+        if(fit==='cover'){const s=Math.max(r.width/nw,r.height/nh);dw=nw*s;dh=nh*s;}
+        else if(fit==='contain'||(fit==='scale-down'&&(nw>r.width||nh>r.height))){const s=Math.min(r.width/nw,r.height/nh);dw=nw*s;dh=nh*s;}
+        else if(fit==='none'||fit==='scale-down'){dw=nw;dh=nh;}
+        const parts=(objPos||'50% 50%').trim().split(/\s+/);
+        left=r.left+parseObjPos(parts[0],r.width,dw);
+        top=r.top+parseObjPos(parts[1]??parts[0],r.height,dh);
+        width=dw;height=dh;
+      }
+      const it=Math.max(0,ct-top),ir=Math.max(0,(left+width)-cr),ib=Math.max(0,(top+height)-cb),il=Math.max(0,cl-left);
+      if(it+ib>=height-1||il+ir>=width-1)return null;
+      const clipPath=(it>0.5||ir>0.5||ib>0.5||il>0.5)?`inset(${it.toFixed(1)}px ${ir.toFixed(1)}px ${ib.toFixed(1)}px ${il.toFixed(1)}px)`:'none';
+      return {left,top,width,height,clipPath};
+    };
+    const collectClips=(el)=>{
+      const clips=[];
+      for(let p=el.parentElement;p&&p!==document.body&&p!==document.documentElement;p=p.parentElement){
+        const st=getComputedStyle(p);
+        const clipX=st.overflowX!=='visible',clipY=st.overflowY!=='visible';
+        if(!clipX&&!clipY)continue;
+        const pr=p.getBoundingClientRect();
+        clips.push({left:pr.left,top:pr.top,right:pr.right,bottom:pr.bottom,clipX,clipY});
+      }
+      return clips;
+    };
+    const isInert=(n)=>!!n?.closest?.('[inert], [aria-hidden="true"]');
+    const findModalMatch=(src)=>{
+      if(!src)return null;
+      for(const dlg of document.querySelectorAll('[role="dialog"], [aria-modal="true"]')){
+        if(isInert(dlg))continue;
+        for(const img of dlg.querySelectorAll('img')){
+          if(img.src===src||img.currentSrc===src){const r=img.getBoundingClientRect();if(r.width>0&&r.height>0)return img;}
+        }
+      }
+      return null;
+    };
     let timer;
-    const anchor=()=>{for(const [key,g] of ui.groups){if(!g.el.isConnected){g.layer.remove();ui.groups.delete(key);continue;}const r=g.el.getBoundingClientRect();Object.assign(g.layer.style,{left:r.left+'px',top:r.top+'px',width:r.width+'px',height:r.height+'px'});}toolbar.hidden=!ui.groups.size;count.textContent=`${entries().length} regions`;};
+    const anchor=()=>{
+      for(const [key,g] of ui.groups){
+        if(!g.el.isConnected){g.layer.remove();ui.groups.delete(key);continue;}
+        let target=g.el;
+        if(isInert(target)){
+          const m=findModalMatch(g.srcUrl);
+          if(m)target=m;
+          else{g.layer.hidden=true;continue;}
+        }
+        const r=target.getBoundingClientRect();
+        const st=target.tagName==='IMG'?getComputedStyle(target):null;
+        const box=computeLayerBox(r,target.naturalWidth||0,target.naturalHeight||0,st?.objectFit,st?.objectPosition,collectClips(target));
+        if(!box){g.layer.hidden=true;continue;}
+        g.layer.hidden=false;
+        Object.assign(g.layer.style,{left:box.left+'px',top:box.top+'px',width:box.width+'px',height:box.height+'px',clipPath:box.clipPath});
+      }
+      toolbar.hidden=!ui.groups.size;
+      const regs=entries().length;
+      count.textContent=ui.groups.size>1?`${ui.groups.size} images · ${regs} regions`:`${regs} regions`;
+    };
     document.addEventListener('scroll',()=>{anchor();tip.hidden=true;},{capture:true,passive:true,signal:abort.signal});
     window.addEventListener('resize',anchor,{passive:true,signal:abort.signal});
     // Catch layout shifts and animated reader resizing, without a permanent frame loop.
     timer=setInterval(()=>{if(ui.groups.size)anchor();},250);
     ui.destroy=()=>{clearInterval(timer);abort.abort();host.remove();};
-    ui.showImage=({srcUrl,targetId,regions,job={}})=>{
+    ui.showImage=({srcUrl,targetId,label,regions,job={}})=>{
       if(ui.dismissed.has(job.id)||(job.startedAt!=null&&job.startedAt<(ui.latestStarted??0)))return;
       const key=targetId?'target:'+targetId:srcUrl;
-      const el=targetId?document.querySelector(`[data-lmt-target="${CSS.escape(targetId)}"]`):[...document.images].find(i=>i.src===srcUrl||i.currentSrc===srcUrl);
+      const el=(targetId&&document.querySelector(`[data-lmt-target="${CSS.escape(targetId)}"]`))||(srcUrl&&[...document.images].find(i=>i.src===srcUrl||i.currentSrc===srcUrl));
       if(!el)throw new Error('The translated image or canvas is no longer on this page. Try again on the visible element.');
-      ui.groups.get(key)?.layer.remove();
+      for(const [k,g] of ui.groups){if(k===key||g.el===el){g.layer.remove();ui.groups.delete(k);}}
       const layer=make('div','layer',null,layers);
       const valid=regions.filter(r=>Array.isArray(r.box)&&r.box.length===4&&r.box.every(Number.isFinite)&&r.box[2]>r.box[0]&&r.box[3]>r.box[1]);
-      ui.groups.set(key,{el,layer,regions:valid});
-      if(ui.groups.size>8){const [key,g]=ui.groups.entries().next().value;g.layer.remove();ui.groups.delete(key);}
+      ui.groups.set(key,{el,srcUrl:srcUrl||el.src||el.currentSrc||'',label:label||'',layer,regions:valid});
+      if(ui.groups.size>24){const [oldKey,oldGroup]=ui.groups.entries().next().value;oldGroup.layer.remove();ui.groups.delete(oldKey);}
       const positionTip=(x,y)=>{const b=tip.getBoundingClientRect();tip.style.left=Math.max(8,Math.min(x+14,innerWidth-b.width-8))+'px';tip.style.top=Math.max(8,Math.min(y+14,innerHeight-b.height-8))+'px';};
       valid.forEach((r,i)=>{const b=r.box.map(v=>Math.max(0,Math.min(1000,v)));const button=make('button','region',null,layer);button.type='button';button.setAttribute('aria-label',`Region ${i+1}: ${r.translated}`);Object.assign(button.style,{top:b[0]/10+'%',left:b[1]/10+'%',height:(b[2]-b[0])/10+'%',width:(b[3]-b[1])/10+'%'});make('span','number',String(i+1),button);
         const preview=(x,y)=>{tip.textContent=r.translated+'\n\nClick to read, select or copy';tip.hidden=false;positionTip(x,y);};
@@ -1486,15 +2185,44 @@ function showOverlay(payload) {
       const id=pl.id||'legacy';if(ui.dismissed.has(id))return;
       if(pl.revision!=null&&pl.revision<=(ui.revisions.get(id)??-1))return;
       ui.revisions.set(id,pl.revision??0);if(ui.revisions.size>100)ui.revisions.delete(ui.revisions.keys().next().value);
-      if(ui.job!==id){panel.classList.remove('mini');minimize.textContent='−';minimize.setAttribute('aria-label','Minimize translation');}
+      const newJob=ui.job!==id;
+      if(newJob){panel.classList.remove('mini');minimize.textContent='−';minimize.setAttribute('aria-label','Minimize translation');cancelBtn.disabled=false;cancelBtn.textContent='Cancel';ui.pipeNodes=null;}
       ui.job=id;panel.hidden=false;
-      const savedScroll=body.scrollTop;body.replaceChildren();
-      const steps=make('div','steps',null,body);
-      for(const s of pl.stages||[]){const row=make('div',`step ${s.state}`,null,steps);make('span','',`${({done:'✓',active:'◐',error:'×',pending:'○'})[s.state]||'○'} ${s.label}`,row);make('span','',`${fmt(s.elapsed)}${s.state==='active'?' · '+(s.phase||'Working…'):''}`,row);if(s.note)row.title=s.note;}
-      make('div','muted',`${pl.done?'Finished':'Elapsed'} ${fmt(pl.elapsed)}${pl.totalTokens?' · '+pl.totalTokens+' output tokens (including thinking)':''}`,body);
-      if(pl.error){make('div','result error',pl.error,body);make('div','muted','Try again from the page’s context menu. Check the local server if the connection failed.',body);}
-      if(pl.text)make('div','result',pl.text,body);
-      ui.text=pl.text||'';copy.disabled=!ui.text;body.scrollTop=savedScroll;
+      ui.cancelBatchId=pl.cancellable&&!pl.done?id:null;
+      cancelBtn.hidden=!ui.cancelBatchId;
+      if(pl.done){cancelBtn.disabled=false;cancelBtn.textContent='Cancel';}
+      const savedScroll=body.scrollTop;
+      if(!ui.pipeNodes||!ui.pipeNodes.steps.isConnected){
+        body.replaceChildren();
+        ui.pipeNodes={steps:make('div','steps',null,body),meta:make('div','muted','',body),errWrap:make('div','',null,body),resEl:make('div','result','',body),lastText:null,lastErr:null};
+        ui.pipeNodes.resEl.hidden=true;
+      }
+      const {steps,meta,errWrap,resEl}=ui.pipeNodes;
+      const savedStepScroll=steps.scrollTop;
+      steps.replaceChildren();
+      for(const s of pl.stages||[]){
+        const row=make('div',`step ${s.state}`,null,steps);
+        make('span','',`${({done:'✓',active:'◐',error:'×',pending:'○'})[s.state]||'○'} ${s.label}`,row);
+        const detail=s.state==='active'?(s.phase||'Working…'):(s.note||'');
+        const right=[fmt(s.elapsed),detail].filter(Boolean).join(' · ');
+        make('span','',right,row);
+        if(s.note)row.title=s.note;
+      }
+      steps.scrollTop=savedStepScroll;
+      meta.textContent=`${pl.done?'Finished':'Elapsed'} ${fmt(pl.elapsed)}${pl.totalTokens?' · '+pl.totalTokens+' output tokens (including thinking)':''}`;
+      const nextErr=pl.error||'';
+      if(nextErr!==ui.pipeNodes.lastErr){
+        ui.pipeNodes.lastErr=nextErr;
+        errWrap.replaceChildren();
+        if(nextErr){make('div','result error',nextErr,errWrap);make('div','muted','Try again from the page’s context menu. Check the local server if the connection failed.',errWrap);}
+      }
+      const nextText=pl.text||'';
+      if(nextText!==ui.pipeNodes.lastText){
+        ui.pipeNodes.lastText=nextText;
+        resEl.textContent=nextText;
+        resEl.hidden=!nextText;
+      }
+      ui.text=nextText;copy.disabled=!ui.text;body.scrollTop=savedScroll;
     };
     document.documentElement.append(host);
     // Top layer avoids site stacking contexts and transformed ancestors.

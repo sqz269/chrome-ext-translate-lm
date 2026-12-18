@@ -12,11 +12,13 @@ const DEFAULTS = {
   autoFallback: true,
   imageInTranslatePass: false,
   tryPrefixCache: false,
-  preemptiveCors: false
+  preemptiveCors: false,
+  batchParallel: 2,
+  batchMemory: true
 };
 
 const textFields = ["endpoint", "model", "targetLang", "systemPrompt", "detectPrompt"];
-const boolFields = ["gemmaVllm", "gemmaImageVerification", "autoFallback", "imageInTranslatePass", "tryPrefixCache", "preemptiveCors"];
+const boolFields = ["gemmaVllm", "gemmaImageVerification", "autoFallback", "batchMemory", "imageInTranslatePass", "tryPrefixCache", "preemptiveCors"];
 
 // The bridge token and the last Vertex bridge address are kept per device (chrome.storage.local), not synced.
 const LOCAL_BRIDGE = 'http://127.0.0.1:8001/v1/chat/completions';
@@ -30,6 +32,7 @@ async function load() {
   for (const f of textFields) {
     document.getElementById(f).value = cfg[f] ?? DEFAULTS[f];
   }
+  document.getElementById('batchParallel').value = cfg.batchParallel ?? DEFAULTS.batchParallel;
   for (const f of boolFields) {
     document.getElementById(f).checked = cfg[f] ?? DEFAULTS[f];
   }
@@ -41,7 +44,13 @@ document.getElementById("save").addEventListener("click", async () => {
   out.gemmaProfileVersion = 2;
   for (const f of textFields) out[f] = document.getElementById(f).value;
   for (const f of boolFields) out[f] = document.getElementById(f).checked;
+  const rawParallel = Number(document.getElementById('batchParallel').value);
   const s = document.getElementById("status");
+  if (!Number.isInteger(rawParallel) || rawParallel < 1 || rawParallel > 8) {
+    s.textContent = 'Batch parallelism must be a whole number from 1 to 8.';
+    return;
+  }
+  out.batchParallel = rawParallel;
   try {
     const url = new URL(out.endpoint);
     if (!['http:', 'https:'].includes(url.protocol)) throw new Error();

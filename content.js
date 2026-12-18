@@ -29,6 +29,7 @@ const onContextMenu = (e) => {
   lastTarget = e.target;
   lastPoint = { x: e.clientX, y: e.clientY };
   syncCanvasMenu(e.target, lastPoint);
+  if (IS_X_HOST) handleXContextMenu(e);
 };
 const onMouseDown = (e) => {
   if (e.button !== 2) return;
@@ -119,7 +120,11 @@ function flash(el) {
 // Pull pixels from the already-decoded <img> instead of refetching. Avoids
 // Referer checks, auth gates, anti-bot, and a redundant network round-trip.
 
-function findImage(srcUrl) {
+function findImage(srcUrl, targetId) {
+  if (targetId) {
+    const byTarget = document.querySelector(`[data-lmt-target="${CSS.escape(targetId)}"]`);
+    if (byTarget?.tagName === "IMG") return byTarget;
+  }
   return [...document.images].find(
     (i) => i.src === srcUrl || i.currentSrc === srcUrl
   );
@@ -183,11 +188,11 @@ async function tryPageFetch(url) {
   }
 }
 
-async function grabImageFromPage(srcUrl) {
+async function grabImageFromPage(srcUrl, targetId) {
   const pageOrigin = location.origin;
-  const img = findImage(srcUrl);
+  const img = findImage(srcUrl, targetId);
 
-  if (img) {
+  if (img && (!img.currentSrc || img.currentSrc === srcUrl)) {
     const viaCanvas = tryCanvas(img);
     if (viaCanvas) {
       return { ok: true, dataUrl: viaCanvas, method: "canvas", pageOrigin };
@@ -199,6 +204,13 @@ async function grabImageFromPage(srcUrl) {
   const viaReload = await tryCanvasReload(srcUrl);
   if (viaReload) {
     return { ok: true, dataUrl: viaReload, method: "canvas-reload", pageOrigin };
+  }
+
+  if (img && img.currentSrc && img.currentSrc !== srcUrl) {
+    const viaCanvas = tryCanvas(img);
+    if (viaCanvas) {
+      return { ok: true, dataUrl: viaCanvas, method: "canvas", pageOrigin };
+    }
   }
 
   const viaFetch = await tryPageFetch(srcUrl);
@@ -460,7 +472,7 @@ chrome.storage.onChanged.addListener(onStorageChange);
 // ─── Message handler ─────────────────────────────────────────────────────────
 const onMessage = (msg, _sender, sendResponse) => {
   if (msg?.cmd === "lmt:grabImage") {
-    grabImageFromPage(msg.srcUrl).then(sendResponse);
+    grabImageFromPage(msg.srcUrl, msg.targetId).then(sendResponse);
     return true; // keep the message channel open for the async response
   }
 
@@ -514,27 +526,89 @@ const SKIP_TAGS = new Set([
 const BLOCK_TAGS = new Set([
   "P", "H1", "H2", "H3", "H4", "H5", "H6",
   "LI", "BLOCKQUOTE", "FIGCAPTION", "DT", "DD",
-  "TD", "TH", "SUMMARY", "CAPTION", "LEGEND"
+  "TD", "TH", "SUMMARY", "CAPTION", "LEGEND", "BUTTON"
+]);
+const STRUCTURAL_CONTAINER_TAGS = new Set([
+  "DIV", "SECTION", "ARTICLE", "HEADER", "FOOTER", "MAIN", "ASIDE", "NAV"
 ]);
 const CONTAINER_TAGS = new Set([
-  "DIV", "SECTION", "ARTICLE", "HEADER", "FOOTER", "MAIN", "ASIDE", "NAV", "SPAN", "A", "LABEL"
+  ...STRUCTURAL_CONTAINER_TAGS, "SPAN", "A", "LABEL"
 ]);
 
-function extractBlockText(el) {
-  const clone = el.cloneNode(true);
-  clone
-    .querySelectorAll("script, style, noscript, svg, rt, rp, .lmt-page-tl, [data-lmt-ignore]")
-    .forEach((n) => n.remove());
-  return PageTranslate.normalizeText(clone.innerText ?? clone.textContent ?? "");
+const ICON_FONT_SELECTOR =
+  ".material-icons, .material-icons-outlined, .material-icons-round, .material-icons-sharp, " +
+  ".material-symbols-outlined, .material-symbols-rounded, .material-symbols-sharp";
+
+function isPageWideNoTranslate(node) {
+  if (!node) return false;
+  if (node === document.documentElement || node === document.body) return true;
+  const bodyLen = (document.body?.textContent || "").length;
+  return bodyLen > 0 && node.parentElement === document.body && (node.textContent || "").length >= bodyLen * 0.7;
+}
+
+function hasNoTranslateAncestor(el) {
+  let cur = el?.closest?.('[translate="no"], .notranslate');
+  while (cur) {
+    if (!isPageWideNoTranslate(cur)) return true;
+    cur = cur.parentElement?.closest?.('[translate="no"], .notranslate');
+  }
+  return false;
+}
+
+function isIgnoredSubtree(el) {
+  if (!el || el.nodeType !== 1) return true;
+  if (SKIP_TAGS.has(el.tagName)) return true;
+  if (el.classList?.contains("lmt-page-tl") || el.hasAttribute?.("data-lmt-ignore")) return true;
+  if (el.id === "__lm_translate_overlay__" || el.id === "__lm_page_bar__") return true;
+  if (el.matches?.(`rt, rp, [contenteditable="true"], ${ICON_FONT_SELECTOR}`)) return true;
+  if (el.matches?.('[translate="no"], .notranslate') && !isPageWideNoTranslate(el)) return true;
+  return false;
+}
+
+function isBlockLikeChild(el) {
+  const disp = getComputedStyle(el).display;
+  if (disp === "none") return false;
+  if (disp === "inline" || disp === "contents" || disp.startsWith("ruby")) return false;
+  // Treat inline-block/inline-flex spans/links as part of the surrounding sentence,
+  // but structural tags (e.g. inline-block div cards) as separate child blocks.
+  if (disp.startsWith("inline-")) return BLOCK_TAGS.has(el.tagName) || STRUCTURAL_CONTAINER_TAGS.has(el.tagName);
+  return true;
+}
+
+function walkOwnNodes(el, directOnly, out) {
+  for (const n of el.childNodes) {
+    if (n.nodeType === 3) {
+      out.push({ node: n, value: n.nodeValue });
+    } else if (n.nodeType === 1) {
+      if (n.tagName === "BR") {
+        out.push({ br: true });
+        continue;
+      }
+      if (isIgnoredSubtree(n)) continue;
+      const st = getComputedStyle(n);
+      if (st.display === "none" || st.visibility === "hidden") continue;
+      if (directOnly && isBlockLikeChild(n)) continue;
+      walkOwnNodes(n, directOnly, out);
+    }
+  }
+}
+
+function extractBlockText(el, directOnly = false) {
+  const nodes = [];
+  walkOwnNodes(el, directOnly, nodes);
+  let raw = "";
+  for (const x of nodes) raw += x.br ? " " : x.value;
+  return PageTranslate.normalizeText(raw);
 }
 
 function isHiddenEl(el) {
   if (!el || !el.isConnected) return true;
-  if (el.closest('[translate="no"], .notranslate, [contenteditable="true"], [data-lmt-ignore], #__lm_translate_overlay__, #__lm_page_bar__')) {
+  if (el.closest(`[contenteditable="true"], [data-lmt-ignore], #__lm_translate_overlay__, #__lm_page_bar__, ${ICON_FONT_SELECTOR}`)) {
     return true;
   }
+  if (hasNoTranslateAncestor(el)) return true;
   const style = getComputedStyle(el);
-  if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return true;
+  if (style.display === "none" || style.visibility === "hidden") return true;
   const r = el.getBoundingClientRect();
   return r.width === 0 && r.height === 0;
 }
@@ -546,14 +620,29 @@ function hasDirectText(el) {
   return false;
 }
 
+function hasVisibleText(el) {
+  if (!/\S/.test(el.textContent || "")) return false;
+  for (const n of el.childNodes) {
+    if (n.nodeType === 3 && /\S/.test(n.nodeValue || "")) return true;
+    if (n.nodeType === 1 && !isIgnoredSubtree(n)) {
+      const st = getComputedStyle(n);
+      if (st.display === "none" || st.visibility === "hidden") continue;
+      if (hasVisibleText(n)) return true;
+    }
+  }
+  return false;
+}
+
 function hasNestedBlockText(el) {
-  for (const child of el.querySelectorAll("p, h1, h2, h3, h4, h5, h6, li, blockquote, div, section, article, td, th, dt, dd, figcaption")) {
-    if (child === el) continue;
-    if (SKIP_TAGS.has(child.tagName)) continue;
-    if (child.classList.contains("lmt-page-tl") || child.hasAttribute("data-lmt-ignore")) continue;
-    if (/\S/.test(child.textContent || "")) {
-      const disp = getComputedStyle(child).display;
-      if (disp !== "inline" && disp !== "contents") return true;
+  for (const child of el.children) {
+    if (isIgnoredSubtree(child)) continue;
+    if (!/\S/.test(child.textContent || "")) continue;
+    const st = getComputedStyle(child);
+    if (st.display === "none" || st.visibility === "hidden") continue;
+    if (isBlockLikeChild(child)) {
+      if (hasVisibleText(child)) return true;
+    } else if (hasNestedBlockText(child)) {
+      return true;
     }
   }
   return false;
@@ -562,6 +651,7 @@ function hasNestedBlockText(el) {
 function collectTranslatableElements(root) {
   const found = [];
   const chosen = new Set();
+  const directChosen = new Set();
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
     acceptNode(node) {
       if (SKIP_TAGS.has(node.tagName)) return NodeFilter.FILTER_REJECT;
@@ -571,47 +661,53 @@ function collectTranslatableElements(root) {
       if (node.id === "__lm_translate_overlay__" || node.id === "__lm_page_bar__") {
         return NodeFilter.FILTER_REJECT;
       }
-      if (node.dataset?.lmtBlock) return NodeFilter.FILTER_REJECT;
+      if (node.dataset?.lmtBlock) {
+        return node.dataset.lmtDirect === "1" ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_REJECT;
+      }
       return NodeFilter.FILTER_ACCEPT;
     }
   });
   for (let el = walker.nextNode(); el; el = walker.nextNode()) {
     const tag = el.tagName;
     if (!BLOCK_TAGS.has(tag) && !CONTAINER_TAGS.has(tag)) continue;
+    if (!/\S/.test(el.textContent || "")) continue;
     if (isHiddenEl(el)) continue;
-    const isSemantic = BLOCK_TAGS.has(tag);
-    if (!isSemantic && !hasDirectText(el)) continue;
-    if (hasNestedBlockText(el)) continue;
-    // Avoid selecting an element inside an already-selected block.
+    // Avoid selecting an element inside an already-selected leaf block, or an inline
+    // element whose owning block-level container was already selected in directOnly mode.
     let p = el.parentElement;
     let covered = false;
+    const inlineEl = !isBlockLikeChild(el);
+    let hitBlockAncestor = false;
     while (p && p !== root) {
-      if (chosen.has(p)) { covered = true; break; }
+      if (chosen.has(p) || (p.dataset?.lmtBlock && p.dataset?.lmtDirect !== "1")) { covered = true; break; }
+      if (inlineEl && !hitBlockAncestor) {
+        if (directChosen.has(p) || p.dataset?.lmtDirect === "1") { covered = true; break; }
+        if (isBlockLikeChild(p)) hitBlockAncestor = true;
+      }
       p = p.parentElement;
     }
     if (covered) continue;
-    chosen.add(el);
-    found.push(el);
+
+    const nested = hasNestedBlockText(el);
+    if (nested) {
+      // Container holds nested blocks (e.g. a comment <div> with direct text plus a nested
+      // reply/timestamp <div>): only claim its own direct/inline text if it actually has direct text.
+      if (!hasDirectText(el)) continue;
+      directChosen.add(el);
+      found.push({ el, directOnly: true });
+    } else {
+      // Leaf block (including <div>s whose text lives inside <span>/<strong>/<a>/<ruby> etc.).
+      chosen.add(el);
+      found.push({ el, directOnly: false });
+    }
   }
   return found;
 }
 
-function collectOriginalTextNodes(el) {
-  const out = [];
-  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
-    acceptNode(node) {
-      const parent = node.parentElement;
-      if (!parent) return NodeFilter.FILTER_REJECT;
-      if (SKIP_TAGS.has(parent.tagName) || parent.closest(".lmt-page-tl, [data-lmt-ignore], rt, rp")) {
-        return NodeFilter.FILTER_REJECT;
-      }
-      return NodeFilter.FILTER_ACCEPT;
-    }
-  });
-  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
-    out.push({ node: n, value: n.nodeValue });
-  }
-  return out;
+function collectOriginalTextNodes(el, directOnly = false) {
+  const raw = [];
+  walkOwnNodes(el, directOnly, raw);
+  return raw.filter((x) => !x.br);
 }
 
 function ensurePageStyle() {
@@ -662,6 +758,7 @@ function destroyPageSession() {
     }
     b.tlEl?.remove();
     delete b.el.dataset.lmtBlock;
+    delete b.el.dataset.lmtDirect;
   }
   s.barHost?.remove();
   document.getElementById("__lmt_page_style__")?.remove();
@@ -669,7 +766,7 @@ function destroyPageSession() {
 
 function applyBlockMode(b, mode) {
   if (!b.translation || !b.el.isConnected) return;
-  if (!b.origNodes) b.origNodes = collectOriginalTextNodes(b.el);
+  if (!b.origNodes) b.origNodes = collectOriginalTextNodes(b.el, b.directOnly);
   if (!b.tlEl) {
     const disp = getComputedStyle(b.el).display;
     const inline = disp === "inline" || disp === "inline-block" || disp === "inline-flex";
@@ -678,7 +775,17 @@ function applyBlockMode(b, mode) {
     span.setAttribute("data-lmt-ignore", "1");
     span.setAttribute("translate", "no");
     span.textContent = b.translation;
-    b.el.append(span);
+    if (b.directOnly) {
+      // Insert translation right after the container's own direct/inline text rather than
+      // after nested child blocks (e.g. replies or timestamps).
+      const last = [...b.origNodes].reverse().find((x) => /\S/.test(x.value)) || b.origNodes[b.origNodes.length - 1];
+      let anchor = last?.node || null;
+      while (anchor && anchor.parentNode !== b.el) anchor = anchor.parentNode;
+      if (anchor?.isConnected) anchor.after(span);
+      else b.el.append(span);
+    } else {
+      b.el.append(span);
+    }
     b.tlEl = span;
   } else {
     b.tlEl.textContent = b.translation;
@@ -890,6 +997,8 @@ function togglePageTranslate() {
     if (pageSession !== session) return;
     if (msg.type === "config" && msg.config) {
       session.targetLang = msg.config.targetLang || "English";
+      const p = Math.floor(Number(msg.config.batchParallel));
+      if (Number.isFinite(p) && p >= 1 && p <= 8) session.maxConcurrent = p;
       registerElements(collectTranslatableElements(document.body || document.documentElement));
       session.pump();
       return;
@@ -963,24 +1072,25 @@ function togglePageTranslate() {
     { rootMargin: "600px 0px 800px 0px" }
   );
 
-  function registerElements(elements) {
-    const extracted = elements.map((el) => ({ el, source: extractBlockText(el) }));
+  function registerElements(entries) {
+    const extracted = entries.map(({ el, directOnly }) => ({ el, directOnly, source: extractBlockText(el, directOnly) }));
     if (!session.blocks.size) {
       session.nonLatinPage = PageTranslate.isPredominantlyNonLatin(
         extracted.map((x) => x.source),
         document.documentElement?.lang || ""
       );
     }
-    for (const { el, source } of extracted) {
+    for (const { el, directOnly, source } of extracted) {
       if (el.dataset.lmtBlock) continue;
       if (!PageTranslate.needsTranslation(source, { targetLang: session.targetLang, nonLatinPage: session.nonLatinPage })) {
         continue;
       }
       const id = session.nextId++;
       el.dataset.lmtBlock = String(id);
+      if (directOnly) el.dataset.lmtDirect = "1";
       const cached = session.cache.get(source);
       const blk = {
-        id, el, source,
+        id, el, directOnly, source,
         translation: cached || null,
         state: cached ? "done" : "queued",
         visible: false,
@@ -998,17 +1108,74 @@ function togglePageTranslate() {
     session.updateBar();
   }
 
-  // Watch dynamically loaded content (infinite scroll, SPA navigation, expanded comments).
+  // Detect in-place text updates where an SPA reuses the same DOM node (e.g. quiz questions
+  // overwriting #q-intro.textContent) and reset those blocks so they re-translate cleanly.
+  function pruneStaleBlocks() {
+    for (const [id, blk] of session.blocks) {
+      if (!blk.el.isConnected) {
+        session.io?.unobserve(blk.el);
+        if (blk.state === "done") session.doneCount = Math.max(0, session.doneCount - 1);
+        else if (blk.state === "failed") session.failedCount = Math.max(0, session.failedCount - 1);
+        session.blocks.delete(id);
+        continue;
+      }
+      if (blk.state !== "done" && blk.state !== "failed") continue;
+      const current = extractBlockText(blk.el, blk.directOnly);
+      const normTl = blk.translation ? PageTranslate.normalizeText(blk.translation) : "";
+      const expected = session.mode === "replace" && normTl ? normTl : blk.source;
+      const wipedTl = blk.state === "done" && blk.tlEl && !blk.tlEl.isConnected;
+      if (wipedTl || (current !== expected && current !== blk.source)) {
+        session.io?.unobserve(blk.el);
+        blk.tlEl?.remove();
+        delete blk.el.dataset.lmtBlock;
+        delete blk.el.dataset.lmtDirect;
+        if (blk.state === "done") session.doneCount = Math.max(0, session.doneCount - 1);
+        else if (blk.state === "failed") session.failedCount = Math.max(0, session.failedCount - 1);
+        session.blocks.delete(id);
+      }
+    }
+  }
+
+  // Watch dynamically loaded or revealed content (infinite scroll, SPA navigation,
+  // tabs/accordions toggling style/class/hidden, fade-in animations, text updates).
+  const isOwnMutNode = (n) => {
+    const el = n?.nodeType === 1 ? n : n?.parentElement;
+    if (!el) return true;
+    if (el.classList?.contains("lmt-page-tl") || el.hasAttribute?.("data-lmt-ignore")) return true;
+    if (el.id === "__lm_page_bar__" || el.id === "__lm_translate_overlay__" || el.id === "__lmt_page_style__") return true;
+    return !!el.closest?.(".lmt-page-tl, [data-lmt-ignore], #__lm_page_bar__, #__lm_translate_overlay__");
+  };
   session.mo = new MutationObserver((mutations) => {
     if (session.stopped) return;
     let relevant = false;
     for (const m of mutations) {
-      for (const n of m.addedNodes) {
-        if (n.nodeType !== 1) continue;
-        if (n.classList?.contains("lmt-page-tl") || n.hasAttribute?.("data-lmt-ignore")) continue;
-        if (n.id === "__lm_page_bar__" || n.id === "__lm_translate_overlay__" || n.id === "__lmt_page_style__") continue;
-        relevant = true;
-        break;
+      if (m.type === "childList") {
+        for (const n of m.addedNodes) {
+          if (n.nodeType !== 1 && n.nodeType !== 3) continue;
+          if (n.nodeType === 3 && !/\S/.test(n.nodeValue || "")) continue;
+          if (isOwnMutNode(n)) continue;
+          relevant = true;
+          break;
+        }
+        if (!relevant && m.removedNodes?.length && m.target?.dataset?.lmtBlock) {
+          // e.g. SPA wiped an already-translated element's children via .textContent = ...
+          relevant = true;
+        }
+      } else if (m.type === "attributes") {
+        if (!isOwnMutNode(m.target)) relevant = true;
+      } else if (m.type === "characterData") {
+        const host = m.target?.parentElement;
+        if (host && !isOwnMutNode(host)) {
+          const blkEl = host.closest?.("[data-lmt-block]");
+          if (!blkEl) {
+            relevant = true;
+          } else {
+            const blk = session.blocks.get(Number(blkEl.dataset.lmtBlock));
+            const cur = blk ? extractBlockText(blk.el, blk.directOnly) : "";
+            const normTl = blk?.translation ? PageTranslate.normalizeText(blk.translation) : "";
+            if (blk && cur !== blk.source && cur !== normTl) relevant = true;
+          }
+        }
       }
       if (relevant) break;
     }
@@ -1016,14 +1183,592 @@ function togglePageTranslate() {
     clearTimeout(session.mutTimer);
     session.mutTimer = setTimeout(() => {
       if (pageSession !== session || session.stopped) return;
+      pruneStaleBlocks();
       registerElements(collectTranslatableElements(document.body || document.documentElement));
       session.pump();
     }, 350);
   });
-  session.mo.observe(document.body || document.documentElement, { childList: true, subtree: true });
+  session.mo.observe(document.body || document.documentElement, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: ["style", "class", "hidden"],
+    characterData: true
+  });
 
   // Fetch target language from background before scanning.
   port.postMessage({ id: `cfg${++session.reqSeq}`, type: "config" });
+}
+
+// ─── X / Twitter custom photo context menu integration ───────────────────────
+// X's web client wraps photos in Base UI's [data-slot="xds-context-menu-trigger"]
+// and intercepts `contextmenu` to render its own [data-slot="xds-menu-content"]
+// popover ("Copy photo link" / "Post photo"), suppressing Chrome's native context
+// menu. On x.com / twitter.com we watch briefly after a photo right-click and
+// inject LM Translate actions into X's menu (Shift+right-click still opens
+// Chrome's native menu).
+
+function isTwitterHost(hostname) {
+  return /(^|\.)(x|twitter)\.com$/i.test(hostname || "");
+}
+
+function isUsablePhotoImage(el) {
+  if (!el || el.tagName !== "IMG") return false;
+  const src = el.src || el.currentSrc || "";
+  if (!src) return false;
+  if (/\/(tweet_video_thumb|ext_tw_video_thumb|amplify_video_thumb)\//i.test(src)) return false;
+  if (el.getAttribute?.("alt") === "Video thumbnail") return false;
+  if (el.getBoundingClientRect) {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+  }
+  return true;
+}
+
+function isXVideoTrigger(trigger) {
+  if (!trigger?.querySelector) return false;
+  if (trigger.querySelector("video")) return true;
+  if (trigger.querySelector('button[aria-label="Play"], button[aria-label="Pause"]')) return true;
+  const img = trigger.querySelector("img");
+  if (
+    img &&
+    (img.getAttribute?.("alt") === "Video thumbnail" ||
+      /\/(tweet_video_thumb|ext_tw_video_thumb|amplify_video_thumb)\//i.test(
+        img.currentSrc || img.src || ""
+      ))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function pickXPhotoAtEvent(target, point, elementsAtPoint) {
+  const trigger = target?.closest?.('[data-slot="xds-context-menu-trigger"]') || null;
+  if (trigger) {
+    if (isXVideoTrigger(trigger)) return null;
+    if (isUsablePhotoImage(target)) return target;
+    for (const el of elementsAtPoint || []) {
+      if (isUsablePhotoImage(el) && trigger.contains(el)) return el;
+    }
+    const img = trigger.querySelector?.("img");
+    return isUsablePhotoImage(img) ? img : null;
+  }
+
+  // Fallback if X renames the trigger attribute or wraps a lightbox/tweetPhoto differently.
+  // Items are still only injected if an X custom menu actually opens after the right-click.
+  if (isUsablePhotoImage(target)) return target;
+  const photoBox = target?.closest?.('[data-testid="tweetPhoto"]') || null;
+  if (photoBox && !photoBox.querySelector?.("video")) {
+    for (const el of elementsAtPoint || []) {
+      if (isUsablePhotoImage(el) && photoBox.contains(el)) return el;
+    }
+    const img = photoBox.querySelector?.("img");
+    if (isUsablePhotoImage(img)) return img;
+  }
+  return null;
+}
+
+function pickBestXImageUrl(img) {
+  // On x.com, img.src is usually name=large (2048w) while srcset's currentSrc may be name=small (680w).
+  return img?.src || img?.currentSrc || "";
+}
+
+function getXPhotoLink(img) {
+  const direct = img?.closest?.('a[href*="/photo/"]');
+  if (direct) return direct.getAttribute("href") || "";
+  const trigger = img?.closest?.('[data-slot="xds-context-menu-trigger"]');
+  const slotWrap = trigger?.parentElement?.parentElement;
+  const sibling = slotWrap?.querySelector?.('a[href*="/photo/"]');
+  if (sibling) return sibling.getAttribute("href") || "";
+  const photoBox = img?.closest?.('[data-testid="tweetPhoto"]');
+  const legacy = photoBox?.closest?.('a[href*="/photo/"]');
+  return legacy?.getAttribute("href") || "";
+}
+
+function parseXPhotoMeta(href) {
+  const m = /\/status\/(\d+)\/photo\/(\d+)/i.exec(href || "");
+  return m ? { statusId: m[1], index: Number(m[2]) } : null;
+}
+
+function isXNonPostAssetUrl(url) {
+  return /\/(profile_images|profile_banners|emoji|tweet_video_thumb|ext_tw_video_thumb|amplify_video_thumb)\//i.test(
+    url || ""
+  );
+}
+
+function collectXPostPhotos(clickedImg, doc, pathname) {
+  if (!clickedImg) return [];
+  const clickedSrc = pickBestXImageUrl(clickedImg);
+  if (!clickedSrc) return [];
+
+  const postScope =
+    clickedImg.closest?.('article, [data-testid="tweet"], [role="dialog"]') || null;
+  if (!postScope?.querySelectorAll) {
+    return [{ img: clickedImg, srcUrl: clickedSrc }];
+  }
+
+  const isDialog = postScope.getAttribute?.("role") === "dialog";
+  const clickedMeta =
+    parseXPhotoMeta(getXPhotoLink(clickedImg)) ||
+    (isDialog ? parseXPhotoMeta(pathname || "") : null);
+  const rawImgs = [];
+
+  if (clickedMeta) {
+    const collectFrom = (root, skipRoot) => {
+      for (const cand of root?.querySelectorAll?.("img") || []) {
+        if (skipRoot?.contains?.(cand)) continue;
+        if (!isUsablePhotoImage(cand)) continue;
+        const trig = cand.closest?.('[data-slot="xds-context-menu-trigger"]');
+        if (trig && isXVideoTrigger(trig)) continue;
+        const meta = parseXPhotoMeta(getXPhotoLink(cand));
+        if (meta && meta.statusId === clickedMeta.statusId) {
+          rawImgs.push({ img: cand, srcUrl: pickBestXImageUrl(cand), order: meta.index });
+        }
+      }
+    };
+    collectFrom(postScope, null);
+    // Lightbox dialog may render only the active slide while the underlying tweet <article>
+    // still holds all N persistent photos for this statusId.
+    if (isDialog && rawImgs.length < 2 && doc?.querySelectorAll) {
+      rawImgs.length = 0;
+      collectFrom(doc, postScope);
+      if (!rawImgs.some((r) => r.srcUrl === clickedSrc)) {
+        rawImgs.push({ img: clickedImg, srcUrl: clickedSrc, order: clickedMeta.index });
+      }
+    }
+    rawImgs.sort((a, b) => a.order - b.order);
+  } else {
+    // Fallback when /photo/ links aren't present: stay within the closest media gallery
+    // or tweet article without crossing into nested quoted tweets or video players.
+    const gallery =
+      clickedImg.closest?.('[class*="group/slides"], .scrollbar-hide') || postScope;
+    const scope = postScope.contains?.(gallery) ? gallery : postScope;
+    const ownerArticle = clickedImg.closest?.('article, [data-testid="tweet"]') || null;
+    let idx = 0;
+    for (const cand of scope.querySelectorAll("img")) {
+      if (!isUsablePhotoImage(cand)) continue;
+      const src = pickBestXImageUrl(cand);
+      if (!src || isXNonPostAssetUrl(src)) continue;
+      const trig = cand.closest?.('[data-slot="xds-context-menu-trigger"]');
+      if (trig && isXVideoTrigger(trig)) continue;
+      if (!trig && !cand.closest?.('[data-testid="tweetPhoto"]') && cand !== clickedImg) continue;
+      if (ownerArticle && cand.closest?.('article, [data-testid="tweet"]') !== ownerArticle) {
+        continue;
+      }
+      rawImgs.push({ img: cand, srcUrl: src, order: ++idx });
+    }
+  }
+
+  // Deduplicate by srcUrl while preserving post order.
+  const seen = new Map();
+  for (const item of rawImgs) {
+    if (!item.srcUrl || seen.has(item.srcUrl)) continue;
+    seen.set(item.srcUrl, { img: item.img, srcUrl: item.srcUrl });
+  }
+  const result = [...seen.values()];
+  if (!result.some((r) => r.srcUrl === clickedSrc)) {
+    result.unshift({ img: clickedImg, srcUrl: clickedSrc });
+  }
+  return result;
+}
+
+function findXMenuContext(menu) {
+  if (!menu?.querySelector) return null;
+  // Secondary guard against video menus ("Copy link at current time" uses icon-clock).
+  if (menu.querySelector('[data-icon="icon-clock"]')) return null;
+
+  const sampleItem = menu.querySelector('[data-slot="xds-menu-item"], [role="menuitem"]:not([data-lmt-x-item])');
+  if (!sampleItem) return null; // Menu may still be rendering its lazy Suspense fallback.
+
+  let listContainer = sampleItem.parentElement;
+  let wrapInDiv = false;
+  if (
+    listContainer &&
+    listContainer !== menu &&
+    listContainer.parentElement &&
+    listContainer.parentElement !== menu &&
+    listContainer.children.length === 1
+  ) {
+    wrapInDiv = true;
+    listContainer = listContainer.parentElement;
+  }
+  if (!listContainer) return null;
+  return { listContainer, sampleItem, wrapInDiv };
+}
+
+const IS_X_HOST = isTwitterHost(location.hostname);
+
+const X_ICON_TRANSLATE = [
+  "m5 8 6 6",
+  "m4 14 6-6 2-3",
+  "M2 5h12",
+  "M7 2h1",
+  "m22 22-5-10-5 10",
+  "M14 18h6"
+];
+const X_ICON_OVERLAY = [
+  "M3 7V5a2 2 0 0 1 2-2h2",
+  "M17 3h2a2 2 0 0 1 2 2v2",
+  "M21 17v2a2 2 0 0 1-2 2h-2",
+  "M7 21H5a2 2 0 0 1-2-2v-2",
+  "M7 8h8",
+  "M7 12h10",
+  "M7 16h6"
+];
+const X_ICON_BATCH_TEXT = [
+  "M12 2 2 7l10 5 10-5-10-5Z",
+  "m2 17 10 5 10-5",
+  "m2 12 10 5 10-5"
+];
+const X_ICON_BATCH_OVERLAY = [
+  "M3 3h7v7H3z",
+  "M14 3h7v7h-7z",
+  "M14 14h7v7h-7z",
+  "M3 14h7v7H3z"
+];
+
+let xMenuSeq = 0;
+let pendingXPhoto = null;
+let xMenuObserver = null;
+let xMenuTimer = null;
+const injectedXMenus = new WeakMap();
+
+function disarmXPhotoMenu() {
+  pendingXPhoto = null;
+  clearTimeout(xMenuTimer);
+  xMenuTimer = null;
+  xMenuObserver?.disconnect();
+  xMenuObserver = null;
+}
+
+function getOpenXMenus() {
+  const nodes = document.querySelectorAll(
+    '[data-slot="xds-menu-content"], [data-base-ui-portal] [role="menu"]'
+  );
+  const out = [];
+  const seen = new Set();
+  for (const el of nodes) {
+    if (seen.has(el)) continue;
+    seen.add(el);
+    if (el.hasAttribute("data-closed") || el.hasAttribute("data-ending-style")) continue;
+    out.push(el);
+  }
+  return out;
+}
+
+function buildXMenuSvg(paths) {
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(NS, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", "18");
+  svg.setAttribute("height", "18");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  svg.setAttribute("role", "img");
+  svg.style.display = "block";
+  svg.style.width = "18px";
+  svg.style.height = "18px";
+  for (const d of paths) {
+    const p = document.createElementNS(NS, "path");
+    p.setAttribute("d", d);
+    svg.append(p);
+  }
+  return svg;
+}
+
+function buildXMenuItem({ label, kind, paths, sampleItem, onSelect }) {
+  const item = document.createElement("div");
+  item.setAttribute("role", "menuitem");
+  item.setAttribute("tabindex", "0");
+  item.setAttribute("data-lmt-x-item", kind);
+  if (sampleItem?.className) {
+    item.className = sampleItem.className;
+  } else {
+    Object.assign(item.style, {
+      display: "flex",
+      alignItems: "center",
+      gap: "8px",
+      padding: "6px 10px",
+      borderRadius: "6px",
+      cursor: "pointer",
+      fontSize: "14px",
+      fontWeight: "500"
+    });
+  }
+
+  const iconWrap = document.createElement("span");
+  const sampleIcon = sampleItem?.querySelector?.("span");
+  if (sampleIcon?.className) {
+    iconWrap.className = sampleIcon.className;
+  } else {
+    Object.assign(iconWrap.style, { display: "inline-flex", flexShrink: "0" });
+  }
+  iconWrap.append(buildXMenuSvg(paths));
+
+  const labelEl = document.createElement("div");
+  const sampleLabel = sampleItem?.querySelector?.("div");
+  if (sampleLabel?.className) {
+    labelEl.className = sampleLabel.className;
+  } else {
+    Object.assign(labelEl.style, { minWidth: "0", flex: "1" });
+  }
+  labelEl.textContent = label;
+
+  item.append(iconWrap, labelEl);
+
+  const setActive = (on) => {
+    if (on) {
+      item.setAttribute("data-highlighted", "");
+      item.style.backgroundColor = "var(--x-hover-subtle, rgba(128, 128, 128, 0.14))";
+    } else {
+      item.removeAttribute("data-highlighted");
+      item.style.backgroundColor = "";
+    }
+  };
+  item.addEventListener("pointerenter", () => setActive(true));
+  item.addEventListener("pointerleave", () => setActive(false));
+  item.addEventListener("focus", () => setActive(true));
+  item.addEventListener("blur", () => setActive(false));
+  item.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    onSelect();
+  });
+  item.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    e.preventDefault();
+    e.stopPropagation();
+    onSelect();
+  });
+  return item;
+}
+
+function closeXContextMenu(menu) {
+  // Base UI sets `insideReactTree = true` during capture of the click inside the
+  // menu and resets it on a 0ms timer, so deferring one tick lets Base UI's own
+  // outside-press handler close the menu smoothly without needing Escape (which
+  // could dismiss an open photo lightbox or an existing translation overlay).
+  const isStillOpen = () =>
+    !!(
+      menu?.isConnected &&
+      menu.hasAttribute("data-open") &&
+      !menu.hasAttribute("data-closed") &&
+      !menu.hasAttribute("data-ending-style")
+    );
+  setTimeout(() => {
+    if (!isStillOpen()) return;
+    try {
+      document.body?.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          pointerType: "mouse"
+        })
+      );
+    } catch {}
+    // React commits setOpen(false) asynchronously after the native listener; check
+    // after a short tick before falling back to Escape.
+    setTimeout(() => {
+      if (!isStillOpen()) return;
+      try {
+        menu.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true, cancelable: true })
+        );
+      } catch {}
+    }, 40);
+  }, 0);
+}
+
+function ensureImageTargetId(img) {
+  if (!img?.isConnected) return null;
+  if (!img.dataset.lmtTarget) {
+    img.dataset.lmtTarget = "i-" + Math.random().toString(36).slice(2, 10);
+  }
+  return img.dataset.lmtTarget;
+}
+
+function triggerXPhotoTranslate(img, srcUrl, overlay, menu) {
+  closeXContextMenu(menu);
+  if (!srcUrl) return;
+  if (img?.isConnected) flash(img);
+  const targetId = ensureImageTargetId(img);
+  chrome.runtime
+    .sendMessage({
+      cmd: "lmt:translateImage",
+      srcUrl,
+      overlay: !!overlay,
+      targetId
+    })
+    .catch(() => {});
+}
+
+function triggerXPostBatchTranslate(photos, overlay, menu) {
+  closeXContextMenu(menu);
+  const items = [];
+  for (const p of photos || []) {
+    if (!p?.srcUrl) continue;
+    if (p.img?.isConnected) flash(p.img);
+    items.push({
+      srcUrl: p.srcUrl,
+      targetId: ensureImageTargetId(p.img)
+    });
+  }
+  if (!items.length) return;
+  chrome.runtime
+    .sendMessage({
+      cmd: "lmt:translateImageBatch",
+      overlay: !!overlay,
+      items
+    })
+    .catch(() => {});
+}
+
+function injectXPhotoMenuItems(menu, pending) {
+  const ctx = findXMenuContext(menu);
+  if (!ctx) return false;
+
+  const existing = menu.querySelector("[data-lmt-x-menu]");
+  if (existing && injectedXMenus.get(menu) === pending.img) {
+    return true;
+  }
+  existing?.remove();
+
+  const group = document.createElement("div");
+  group.setAttribute("data-lmt-x-menu", "1");
+  group.setAttribute("data-lmt-ignore", "1");
+  group.setAttribute("translate", "no");
+
+  const makeSep = () => {
+    const sep = document.createElement("div");
+    sep.setAttribute("role", "separator");
+    Object.assign(sep.style, {
+      height: "1px",
+      margin: "4px 6px",
+      background: "var(--x-border-normal, rgba(128, 128, 128, 0.25))"
+    });
+    return sep;
+  };
+  const appendAction = (act) => {
+    const item = buildXMenuItem({
+      label: act.label,
+      kind: act.kind,
+      paths: act.paths,
+      sampleItem: ctx.sampleItem,
+      onSelect: act.onSelect
+    });
+    if (ctx.wrapInDiv) {
+      const wrap = document.createElement("div");
+      wrap.append(item);
+      group.append(wrap);
+    } else {
+      group.append(item);
+    }
+  };
+
+  group.append(makeSep());
+  appendAction({
+    label: "Translate image",
+    kind: "text",
+    paths: X_ICON_TRANSLATE,
+    onSelect: () => triggerXPhotoTranslate(pending.img, pending.srcUrl, false, menu)
+  });
+  appendAction({
+    label: "Translate image (hover boxes)",
+    kind: "overlay",
+    paths: X_ICON_OVERLAY,
+    onSelect: () => triggerXPhotoTranslate(pending.img, pending.srcUrl, true, menu)
+  });
+
+  const postPhotos = pending.postPhotos || [];
+  if (postPhotos.length > 1) {
+    group.append(makeSep());
+    appendAction({
+      label: `Translate all ${postPhotos.length} images`,
+      kind: "batch-text",
+      paths: X_ICON_BATCH_TEXT,
+      onSelect: () => triggerXPostBatchTranslate(postPhotos, false, menu)
+    });
+    appendAction({
+      label: `Translate all ${postPhotos.length} (hover boxes)`,
+      kind: "batch-overlay",
+      paths: X_ICON_BATCH_OVERLAY,
+      onSelect: () => triggerXPostBatchTranslate(postPhotos, true, menu)
+    });
+  }
+
+  ctx.listContainer.append(group);
+  injectedXMenus.set(menu, pending.img);
+  return true;
+}
+
+function armXPhotoMenu(img) {
+  const srcUrl = pickBestXImageUrl(img);
+  if (!srcUrl) {
+    disarmXPhotoMenu();
+    return;
+  }
+  disarmXPhotoMenu();
+  const seq = ++xMenuSeq;
+  const existingMenus = new Set(getOpenXMenus());
+  const postPhotos = collectXPostPhotos(img, document, location.pathname);
+  pendingXPhoto = { seq, img, srcUrl, postPhotos, ts: Date.now(), existingMenus };
+
+  const tryInject = () => {
+    const cur = pendingXPhoto;
+    if (!cur || cur.seq !== seq) return;
+    if (Date.now() - cur.ts > 3000) {
+      disarmXPhotoMenu();
+      return;
+    }
+    const openMenus = getOpenXMenus();
+    const freshMenu = openMenus.find((m) => !cur.existingMenus.has(m));
+    if (freshMenu) {
+      if (injectXPhotoMenuItems(freshMenu, cur)) disarmXPhotoMenu();
+      return;
+    }
+    // If the user re-right-clicked the same photo while its menu stayed mounted in place,
+    // keep its existing injected items valid (or inject if missing), without stealing focus
+    // from a different photo's menu that is about to unmount.
+    const sameMenu = openMenus.find((m) => injectedXMenus.get(m) === cur.img);
+    if (sameMenu && !sameMenu.querySelector("[data-lmt-x-menu]")) {
+      if (injectXPhotoMenuItems(sameMenu, cur)) disarmXPhotoMenu();
+    }
+  };
+
+  xMenuObserver = new MutationObserver(tryInject);
+  xMenuObserver.observe(document.body || document.documentElement, {
+    childList: true,
+    subtree: true
+  });
+  xMenuTimer = setTimeout(disarmXPhotoMenu, 3000);
+  queueMicrotask(tryInject);
+}
+
+function handleXContextMenu(e) {
+  // Shift+right-click intentionally bypasses X's custom menu for Chrome's native menu.
+  if (e.shiftKey && (e.clientX !== 0 || e.clientY !== 0)) {
+    disarmXPhotoMenu();
+    return;
+  }
+  const hasPoint = e.clientX !== 0 || e.clientY !== 0;
+  const els = hasPoint ? document.elementsFromPoint(e.clientX, e.clientY) : [];
+  const img = pickXPhotoAtEvent(e.target, hasPoint ? { x: e.clientX, y: e.clientY } : null, els);
+  if (img) armXPhotoMenu(img);
+  else disarmXPhotoMenu();
+}
+
+const onXPointerDown = (e) => {
+  if (e.button !== 0) return;
+  if (e.target?.closest?.("[data-lmt-x-menu]")) return;
+  disarmXPhotoMenu();
+};
+if (IS_X_HOST) {
+  document.addEventListener("pointerdown", onXPointerDown, true);
 }
 
 // ─── e-hentai gallery pages: entry point for the translated reader ───────────
@@ -1054,12 +1799,15 @@ if (window === window.top) {
 // Register teardown so the next injection can cleanly replace this one.
 globalThis.__lmtTeardown = () => {
   destroyPageSession();
+  disarmXPhotoMenu();
+  document.querySelectorAll("[data-lmt-x-menu]").forEach((n) => n.remove());
   readerLink?.remove();
   readerLink = null;
   document.removeEventListener("DOMContentLoaded", addReaderLink);
   document.removeEventListener("contextmenu", onContextMenu, true);
   document.removeEventListener("mousedown", onMouseDown, true);
   document.removeEventListener("pointerover", onPointerOver, true);
+  document.removeEventListener("pointerdown", onXPointerDown, true);
   window.removeEventListener("focus", onTabFocus);
   chrome.runtime.onMessage.removeListener(onMessage);
   chrome.storage.onChanged.removeListener(onStorageChange);

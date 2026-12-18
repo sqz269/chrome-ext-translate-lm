@@ -21,6 +21,8 @@ Right-click anywhere to get:
 | **Translate canvas with local LM**  | Rasterizes the `<canvas>` under your cursor (even behind a click-catcher overlay, with visible-tab crop fallback for tainted/WebGL canvases) and translates it into the corner overlay. |
 | **Translate canvas (hover boxes)**  | Rasterizes the `<canvas>`, runs two-pass detection + translation, and anchors interactive hover boxes directly over the `<canvas>`. |
 
+On **X / Twitter** (`x.com` / `twitter.com`), **Translate image** and **Translate image (hover boxes)** are injected directly into X's custom photo right-click menu (Shift + right-click still opens Chrome's native menu). On multi-image posts (grids or horizontal carousels), the menu also adds **Translate all N images** and **Translate all N (hover boxes)** to batch-translate every photo in the post in order with cross-page continuity, carousel clipping, lightbox box sync, and a live Cancel button.
+
 The hover-box mode expects a model that returns Gemma-style grounding output:
 
 ```json
@@ -36,6 +38,7 @@ Click the extension icon to open settings:
 - **Endpoint** — defaults to `http://localhost:1234/v1/chat/completions`
 - **Model** — leave blank to use whatever's loaded; set explicitly if you run multiple
 - **Target language** — what to translate *into*
+- **Batch parallelism** — 1–8 concurrent requests (controls X/Twitter batch image workers and full-page text translation concurrency; default `2`). Uncheck **Use previous images as context in batch translation** to run both detection and verification/translation fully in parallel instead of in-order with cross-page continuity.
 - **System prompt** — translation instruction (use `{LANG}` as placeholder)
 - **Detection prompt** — the grounding prompt for hover-box mode
 
